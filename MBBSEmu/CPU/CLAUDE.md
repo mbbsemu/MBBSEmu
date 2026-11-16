@@ -135,7 +135,6 @@ Instructions that are not handled inline by the fast loop route to `Fallback:`, 
 - Instructions starting at `IP >= 0xFFF1` (within 15 bytes of segment end, where decoding could straddle `0xFFFF`)
 - Segments without a full 64 KB raw pointer (e.g., `InstructionList`-only test segments or short segments)
 - Uncommon/complex opcodes (`ENTER`, `IRET`, `LOOP*`, `XLATB`, `SHLD`, `RCL`/`RCR`/`ROL`/`ROR`, `CMPS*`, `SCAS*`, `LODS*`, etc.)
-- `DEBUG` builds when `CPUBreakpoints`, `CPUDebugRanges`, or `WatchedVariables` are active
 
 `TickFallback()` executes a single instruction using `Iced.Intel`:
 
@@ -152,16 +151,6 @@ In `ProtectedModeMemoryCore`, `GetInstruction(CS, IP)` decodes directly from the
 The dispatch switch in `TickFallback()` has ~100 cases organized into two groups:
 - **Control-flow instructions** (jumps, calls, returns, loops, iret) — handler sets IP directly, then `return` from `TickFallback()` to skip the IP increment
 - **Non-control-flow instructions** (arithmetic, logic, memory, FPU, string, I/O) — handler executes, then falls through to `IP += Length`
-
-### Debug Infrastructure (DEBUG builds only)
-
-Three debug features are configured in `Reset()`:
-
-- **CPUBreakpoints** (`List<FarPtr>`) — if CS:IP matches, calls `Debugger.Break()`
-- **CPUDebugRanges** (`List<List<FarPtr>>`) — if CS:IP falls within a start..end pair, logs disassembly + register dump + FPU stack to console each tick
-- **WatchedVariables** (`Dictionary<(FarPtr, ushort), byte[]>`) — detects memory changes between ticks and logs them
-
-In `DEBUG` builds, `Execute` checks whether any of `CPUBreakpoints`, `CPUDebugRanges`, or `WatchedVariables` is non-empty and automatically routes every instruction through `TickFallback()` so breakpoints, instruction trace ranges, and variable watches trigger on every instruction. Stack and `CALL` operations also log push/pop/call details when `_showDebug` is active.
 
 ### Shared Arithmetic, Shift, and Flag Helpers
 
@@ -383,7 +372,7 @@ Tests assemble small instruction sequences, execute them, and verify register/me
 
 ## Adding a New Instruction
 
-1. **Always implement the `TickFallback()` path first** (required for instructions near `0xFFF1..0xFFFF`, `InstructionList`-only test segments, 32-bit prefixes, and `DEBUG` breakpoint/trace runs):
+1. **Always implement the `TickFallback()` path first** (required for instructions near `0xFFF1..0xFFFF`, `InstructionList`-only test segments, and 32-bit prefixes):
    - Add a new `case Mnemonic.XXX:` entry in the `TickFallback()` switch (control-flow → `return` section, or non-control-flow → `break` section)
    - Create `Op_XXX()` method with `[MethodImpl(OpcodeCompilerOptimizations)]`
    - If the instruction has size variants, create `Op_XXX_8()`, `Op_XXX_16()`, `Op_XXX_32()` with `[MethodImpl(OpcodeSubroutineCompilerOptimizations)]`

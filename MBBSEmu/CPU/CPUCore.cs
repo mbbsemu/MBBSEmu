@@ -44,29 +44,6 @@ namespace MBBSEmu.CPU
         /// </summary>
         private Instruction _currentInstruction;
 
-        //Debug Pointers
-
-        /// <summary>
-        ///     Pointer to the current instruction CS:IP (for debugging)
-        /// </summary>
-        private FarPtr _currentInstructionPointer { get; set; }
-
-        /// <summary>
-        ///     Pointer to the previous instruction CS:IP (for debugging)
-        /// </summary>
-        private FarPtr _previousInstructionPointer { get; set; }
-
-        /// <summary>
-        ///     Previous Location of a CALL into the current function
-        /// </summary>
-        private FarPtr _previousCallPointer { get; set; }
-
-        /// <summary>
-        ///     Defines if additional debug (disassembly, registers, etc.) is to be displayed with
-        ///     each instruction being executed
-        /// </summary>
-        private bool _showDebug { get; set; }
-
         /// <summary>
         ///     Initial Value of the ES Register
         /// </summary>
@@ -124,11 +101,6 @@ namespace MBBSEmu.CPU
         private readonly Dictionary<int, IInterruptHandler> _interruptHandlers = new();
         private readonly Dictionary<int, IIOPort> _ioPortHandlers = new();
 
-        private List<List<FarPtr>> CPUDebugRanges = [];
-        private List<FarPtr> CPUBreakpoints = [];
-        private bool CPUDebugBreak = false;
-        private Dictionary<(FarPtr, ushort), byte[]> WatchedVariables = new();
-
         private byte** _segments;
         private byte* _flatRealMemory;
 
@@ -170,11 +142,6 @@ namespace MBBSEmu.CPU
             InvokeExternalFunctionDelegate invokeExternalFunctionDelegate,
             IEnumerable<IInterruptHandler> interruptHandlers, IDictionary<int, IIOPort> ioPortHandlers)
         {
-            //Setup Debug Pointers
-            _currentInstructionPointer = FarPtr.Empty;
-            _previousInstructionPointer = FarPtr.Empty;
-            _previousCallPointer = FarPtr.Empty;
-
             //Setup Delegate Call
             _invokeExternalFunctionDelegate = invokeExternalFunctionDelegate;
 
@@ -218,52 +185,6 @@ namespace MBBSEmu.CPU
             //These two values are the final values popped off on the routine's last RETF
             //Seeing a ushort.max for CS and IP tells the routine it's now done
             Push(uint.MaxValue);
-
-            //Setup Debug
-
-            /* ---------------------------
-             * ##    CPU Breakpoints    ##
-             * ---------------------------
-             * The below list specifies addresses where the CPU will be halted, allowing you to break operation and inspect.
-             * You can specify any number of offsets in any order. Because this will only work in DEBUG, and is evaluated
-             * during operation with each instruction, having a large number of breakpoints will slow down the CPU
-             */
-            CPUBreakpoints =
-            [
-                //Below would break the CPU at the CS:IP of 0x1:0x100
-                //new(0x1, 0x100)
-            ];
-
-            /* ---------------------------
-             * ##    CPU Debug Ranges   ##
-             * ---------------------------
-             * The below list specifies a list of address ranges where CPU debug information will be logged to the console
-             * for each executed instruction (including register debug information as well). Values must be in START->END
-             * order within their own pair, but pairs can be added to the list in any order.
-             */
-            CPUDebugRanges =
-            [
-                //[
-                //    new FarPtr(0x1, 0xD23),
-                //    new FarPtr(0x1, 0xD59)
-                //],
-                //[
-                //    new FarPtr(0x1, 0x44B),
-                //    new FarPtr(0x1, 0x475)
-                //]
-            ];
-
-            /* ---------------------------
-             * ##    Watched Memory     ##
-             * ---------------------------
-             * The below Dictionary specified the addresses that will be watched for changes between CPU ticks. This will
-             * assist in isolating any issues that might be occurring with memory corruption or in other areas of the code
-             * not currently being debugged.
-             */
-            WatchedVariables =
-            [
-                //{ (new FarPtr(0x9, 0x469), 2), null }
-            ];
         }
 
         /// <summary>
@@ -301,12 +222,6 @@ namespace MBBSEmu.CPU
         public ushort Pop()
         {
             var value = Memory.GetWord(Registers.SS, Registers.SP);
-
-#if DEBUG
-            if (_showDebug)
-                _logger.Debug($"Popped {value:X4} from {Registers.SP:X4}");
-#endif
-
             Registers.SP += 2;
             return value;
         }
@@ -319,11 +234,6 @@ namespace MBBSEmu.CPU
         public uint PopDWord()
         {
             var value = Memory.GetDWord(Registers.SS, Registers.SP);
-#if DEBUG
-            if (_showDebug)
-                _logger.Debug($"Popped {value:X8} from {Registers.SP:X4}");
-#endif
-
             Registers.SP += 4;
             return value;
         }
@@ -337,11 +247,6 @@ namespace MBBSEmu.CPU
         {
             Registers.SP -= 2;
             Memory.SetWord(Registers.SS, Registers.SP, value);
-
-#if DEBUG
-            if (_showDebug)
-                _logger.Debug($"Pushed {value:X4} to {Registers.SP:X4}");
-#endif
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -359,11 +264,6 @@ namespace MBBSEmu.CPU
         {
             Registers.SP -= 4;
             Memory.SetDWord(Registers.SS, Registers.SP, value);
-
-#if DEBUG
-            if (_showDebug)
-                _logger.Debug($"Pushed {value:X8} to {Registers.SP:X4}");
-#endif
         }
 
         /// <summary>
@@ -730,17 +630,6 @@ namespace MBBSEmu.CPU
                 TickFallback();
                 return;
             }
-
-#if DEBUG
-            if (CPUBreakpoints.Count > 0 || CPUDebugRanges.Count > 0 || WatchedVariables.Count > 0)
-            {
-                while (!Registers.Halt && maxInstructions-- > 0)
-                {
-                    TickFallback();
-                }
-                return;
-            }
-#endif
 
             if (GetSegPtr(Registers.CS) == null)
             {
@@ -2092,48 +1981,8 @@ namespace MBBSEmu.CPU
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal void TickFallback()
         {
-#if DEBUG
-            _currentInstructionPointer.Offset = Registers.IP;
-            _currentInstructionPointer.Segment = Registers.CS;
-#endif
-
             _currentInstruction = Memory.GetInstruction(Registers.CS, Registers.IP);
             _currentOperationSize = GetCurrentOperationSize();
-
-#if DEBUG
-            //Evaluate Breakpoints
-            if (CPUBreakpoints.Contains(_currentInstructionPointer))
-                Debugger.Break();
-
-            //Evaluate Debug Ranges
-            if (CPUDebugRanges.Any(x => x[0] <= _currentInstructionPointer && x[1] >= _currentInstructionPointer))
-            {
-                _showDebug = true; //Set to log Register values to console after execution
-                _logger.Debug($"{Registers.CS:X4}:{_currentInstruction.IP16:X4} {_currentInstruction}");
-                foreach (var l in Registers.ToString().Split("\n"))
-                    _logger.Debug(l);
-                for (var i = 0; i < 8; i++)
-                    _logger.Debug($"FPU[{i}]: {FpuStack[i]} {(i == Registers.Fpu.GetStackTop() ? " <--" : string.Empty)}");
-            }
-            else
-            {
-                _showDebug = false;
-            }
-
-            //Evaluate Watched Variables
-            foreach (var (address, length) in WatchedVariables.Keys)
-            {
-                var value = Memory.GetArray(address.Segment, address.Offset, length);
-                if (WatchedVariables[(address, length)] == null || !value.SequenceEqual(WatchedVariables[(address, length)]))
-                {
-                    _logger.Debug($"Value Change @ {address} :: Old: {WatchedVariables[(address, length)]} :: New: {value.ToHexString()}");
-                    WatchedVariables[(address, length)] = value.ToArray();
-                }
-            }
-
-            _currentInstructionPointer.Offset = Registers.IP;
-            _currentInstructionPointer.Segment = Registers.CS;
-#endif
 
             InstructionCounter++;
 
@@ -2605,22 +2454,7 @@ namespace MBBSEmu.CPU
                     throw new ArgumentOutOfRangeException($"Unsupported OpCode: {_currentInstruction.Mnemonic}");
             }
 
-#if DEBUG
-            _previousInstructionPointer.Offset = Registers.IP;
-            _previousInstructionPointer.Segment = Registers.CS;
-#endif
-
             Registers.IP += (ushort)_currentInstruction.Length;
-
-#if DEBUG
-            if (_showDebug)
-            {
-                //_logger.InfoRegisters(this);
-
-                if (CPUDebugBreak)
-                    Debugger.Break();
-            }
-#endif
         }
 
         /// <summary>
@@ -3043,10 +2877,6 @@ namespace MBBSEmu.CPU
                             case Register.DS:
                             case Register.None:
                                 {
-#if DEBUG
-                                    if (_currentInstruction.MemoryIndex != Register.None)
-                                        throw new Exception($"Unknown GetOperandOffset MemoryBase: {_currentInstruction}");
-#endif
                                     break;
                                 }
 
@@ -3074,20 +2904,12 @@ namespace MBBSEmu.CPU
 
                             case Register.SI:
                                 {
-#if DEBUG
-                                    if (_currentInstruction.MemoryIndex != Register.None)
-                                        throw new Exception($"Unknown GetOperandOffset MemoryBase: {_currentInstruction}");
-#endif
                                     result += Registers.SI;
                                     break;
                                 }
 
                             case Register.DI:
                                 {
-#if DEBUG
-                                    if (_currentInstruction.MemoryIndex != Register.None)
-                                        throw new Exception($"Unknown GetOperandOffset MemoryBase: {_currentInstruction}");
-#endif
                                     result += Registers.DI;
                                     break;
                                 }
@@ -4959,9 +4781,6 @@ namespace MBBSEmu.CPU
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Call()
         {
-            _previousCallPointer.Segment = Registers.CS;
-            _previousCallPointer.Offset = Registers.IP;
-
             switch (_currentInstruction.Op0Kind)
             {
                 case OpKind.FarBranch16 when _currentInstruction.FarBranchSelector > 0xFF00:
@@ -4977,11 +4796,6 @@ namespace MBBSEmu.CPU
 
                         var csBeforeCall = Registers.CS;
                         var ipBeforeCall = Registers.IP;
-
-#if DEBUG
-                        if (_showDebug)
-                            _logger.Info($"CALL {_currentInstruction.FarBranchSelector:X4}:{_currentInstruction.Immediate16:X4}");
-#endif
 
                         _invokeExternalFunctionDelegate(_currentInstruction.FarBranchSelector,
                             _currentInstruction.Immediate16);
@@ -5005,11 +4819,6 @@ namespace MBBSEmu.CPU
 
                         Registers.CS = _currentInstruction.FarBranchSelector;
                         Registers.IP = _currentInstruction.FarBranch16;
-
-#if DEBUG
-                        if (_showDebug)
-                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
-#endif
                         break;
                     }
                 case OpKind.NearBranch16:
@@ -5018,11 +4827,6 @@ namespace MBBSEmu.CPU
                         //Push the IP of the **NEXT** instruction to the stack
                         Push((ushort)(Registers.IP + _currentInstruction.Length));
                         Registers.IP = _currentInstruction.NearBranch16;
-
-#if DEBUG
-                        if (_showDebug)
-                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
-#endif
                         break;
                     }
                 case OpKind.Register:
@@ -5030,11 +4834,6 @@ namespace MBBSEmu.CPU
                         var destinationOffset = Registers.GetValue(_currentInstruction.Op0Register);
                         Push((ushort)(Registers.IP + _currentInstruction.Length));
                         Registers.IP = destinationOffset;
-
-#if DEBUG
-                        if (_showDebug)
-                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
-#endif
                         break;
                     }
                 case OpKind.Memory when _currentInstruction.IsCallFarIndirect:
@@ -5052,11 +4851,6 @@ namespace MBBSEmu.CPU
                                 Memory.GetWord(Registers.GetValue(_currentInstruction.MemorySegment), offset);
                             Push((ushort)(Registers.IP + _currentInstruction.Length));
                             Registers.IP = destinationOffset;
-
-#if DEBUG
-                            if (_showDebug)
-                                _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
-#endif
                         }
                         else
                         {
@@ -5093,11 +4887,6 @@ namespace MBBSEmu.CPU
 
             Registers.CS = destinationPointer.Segment;
             Registers.IP = destinationPointer.Offset;
-
-#if DEBUG
-            if (_showDebug)
-                _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
-#endif
 
             //Loaded an Exported Function Delegate from Memory
             if (Registers.CS > 0xFF00)
