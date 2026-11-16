@@ -383,7 +383,7 @@ namespace MBBSEmu.Tests.CPU
             byte imm8 = (byte)rng.Next(256);
             sbyte simm8 = (sbyte)rng.Next(-128, 128);
 
-            switch (rng.Next(40))
+            switch (rng.Next(43))
             {
                 case 0: asm.add(r16a, r16b); break;
                 case 1: asm.add(r8a, r8b); break;
@@ -424,7 +424,17 @@ namespace MBBSEmu.Tests.CPU
                 case 36: asm.imul(r16a, r16b); break;
                 case 37: asm.imul(r16a, r16b, simm8); break;
                 case 38: asm.cbw(); break;
-                case 39:
+                case 39: asm.cwd(); break;
+                case 40: asm.sahf(); break;
+                case 41:
+                {
+                    var jcxzSkip = asm.CreateLabel();
+                    asm.jcxz(jcxzSkip);
+                    asm.inc(r16a);
+                    asm.Label(ref jcxzSkip);
+                    break;
+                }
+                case 42:
                 {
                     var skipLabel = asm.CreateLabel();
                     switch (rng.Next(6))

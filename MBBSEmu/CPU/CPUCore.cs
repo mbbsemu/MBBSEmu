@@ -286,18 +286,14 @@ namespace MBBSEmu.CPU
         /// </summary>
         public void Tick() => Execute(1);
 
-        private bool _stateSynced;
-        private ushort* _gpr;
-
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void SyncFromException(long budget, long rem)
+        private void SyncFromException(ushort* g, bool stateSynced, long budget, long rem)
         {
-            if (!_stateSynced)
+            if (!stateSynced)
             {
                 InstructionCounter += budget - rem + 1;
-                if (_gpr != null)
+                if (g != null)
                 {
-                    ushort* g = _gpr;
                     Registers.AX = g[0]; Registers.CX = g[1]; Registers.DX = g[2]; Registers.BX = g[3];
                     Registers.SP = g[4]; Registers.BP = g[5]; Registers.SI = g[6]; Registers.DI = g[7];
                 }
@@ -381,7 +377,6 @@ namespace MBBSEmu.CPU
         private byte MemR8Slow(ushort seg, ushort off, ushort ipBefore)
         {
             Registers.IP = ipBefore;
-            _stateSynced = false;
             if (Memory != null)
                 return Memory.GetByte(seg, off);
             ThrowGeneralProtectionFault(seg, off);
@@ -392,7 +387,6 @@ namespace MBBSEmu.CPU
         private ushort MemR16Slow(ushort seg, ushort off, ushort ipBefore)
         {
             Registers.IP = ipBefore;
-            _stateSynced = false;
             if (Memory != null)
             {
                 if (_flatRealMemory != null)
@@ -407,7 +401,6 @@ namespace MBBSEmu.CPU
         private void MemW8Slow(ushort seg, ushort off, byte val, ushort ipBefore)
         {
             Registers.IP = ipBefore;
-            _stateSynced = false;
             if (Memory != null)
             {
                 Memory.SetByte(seg, off, val);
@@ -420,7 +413,6 @@ namespace MBBSEmu.CPU
         private void MemW16Slow(ushort seg, ushort off, ushort val, ushort ipBefore)
         {
             Registers.IP = ipBefore;
-            _stateSynced = false;
             if (Memory != null)
             {
                 if (_flatRealMemory != null)
@@ -453,9 +445,8 @@ namespace MBBSEmu.CPU
         private byte* GetOverrideSegBase(int segOverride) => GetSegPtr(GetSegVal(segOverride));
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void MovsbSlow(byte* segBase, byte* esBase, int segOverride, int repPrefix, ushort ipBefore)
+        private void MovsbSlow(ushort* gpr, byte* segBase, byte* esBase, int segOverride, int repPrefix, ushort ipBefore)
         {
-            ushort* gpr = _gpr;
             int step = Registers.DirectionFlag ? -1 : 1;
             ushort count = repPrefix != 0 ? gpr[1] : (ushort)1;
             if (segBase != null && esBase != null)
@@ -495,9 +486,8 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void MovswSlow(byte* segBase, byte* esBase, int segOverride, int repPrefix, ushort ipBefore)
+        private void MovswSlow(ushort* gpr, byte* segBase, byte* esBase, int segOverride, int repPrefix, ushort ipBefore)
         {
-            ushort* gpr = _gpr;
             int step = Registers.DirectionFlag ? -2 : 2;
             ushort count = repPrefix != 0 ? gpr[1] : (ushort)1;
             if (segBase != null && esBase != null)
@@ -526,9 +516,8 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void StosbSlow(byte* esBase, byte val, int repPrefix, ushort ipBefore)
+        private void StosbSlow(ushort* gpr, byte* esBase, byte val, int repPrefix, ushort ipBefore)
         {
-            ushort* gpr = _gpr;
             int step = Registers.DirectionFlag ? -1 : 1;
             ushort count = repPrefix != 0 ? gpr[1] : (ushort)1;
             if (esBase != null)
@@ -562,9 +551,8 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void StoswSlow(byte* esBase, ushort val, int repPrefix, ushort ipBefore)
+        private void StoswSlow(ushort* gpr, byte* esBase, ushort val, int repPrefix, ushort ipBefore)
         {
-            ushort* gpr = _gpr;
             int step = Registers.DirectionFlag ? -2 : 2;
             ushort count = repPrefix != 0 ? gpr[1] : (ushort)1;
             if (esBase != null && !Registers.DirectionFlag && gpr[7] + (count << 1) <= 0x10000)
@@ -601,8 +589,8 @@ namespace MBBSEmu.CPU
                     {
                         ea = *(ushort*)(csBase + ip);
                         ip += 2;
-                        segBase = dsBase;
-                        break;
+                        segBase = segOverride < 0 ? dsBase : GetOverrideSegBase(segOverride);
+                        return ea;
                     }
                     ea = gpr[5]; segBase = ssBase; break; // BP (SS)
                 default:
@@ -654,14 +642,13 @@ namespace MBBSEmu.CPU
             gpr[5] = Registers.BP;
             gpr[6] = Registers.SI;
             gpr[7] = Registers.DI;
-            _gpr = gpr;
 
             long budget = maxInstructions;
             long rem = budget;
+            bool stateSynced = false;
             try
             {
                 int ip = Registers.IP;
-                _stateSynced = false;
 
                 byte* csBase = GetSegPtr(Registers.CS);
                 byte* dsBase = GetSegPtr(Registers.DS);
@@ -1155,24 +1142,46 @@ namespace MBBSEmu.CPU
 
                         // Form 4: ALU AL, imm8
                         case 0x04: case 0x0C: case 0x14: case 0x1C:
-                        case 0x24: case 0x2C: case 0x34: case 0x3C:
+                        case 0x24: case 0x2C: case 0x34:
                         {
                             subOp = (op >> 3) & 7;
                             bSrc = csBase[ip++];
                             byte* alPtr = GetReg8Ptr(gpr, 0);
-                            bVal = ExecAlu8(subOp, *alPtr, bSrc);
-                            if (subOp != 7) *alPtr = bVal;
+                            *alPtr = ExecAlu8(subOp, *alPtr, bSrc);
                             break;
                         }
+                        case 0x3C: // CMP AL, imm8
+                            bSrc = csBase[ip++];
+                            bVal = *GetReg8Ptr(gpr, 0);
+                            subOp = bVal - bSrc;
+                            bVal = (byte)subOp;
+                            Registers.CarryFlag = subOp < 0;
+                            subOp = *GetReg8Ptr(gpr, 0) ^ bSrc;
+                            Registers.OverflowFlag = ((subOp & (*GetReg8Ptr(gpr, 0) ^ bVal)) & 0x80) != 0;
+                            Registers.AuxiliaryCarryFlag = ((subOp ^ bVal) & 0x10) != 0;
+                            EvalSzp8(bVal);
+                            break;
 
                         // Form 5: ALU AX, imm16
                         case 0x05: case 0x0D: case 0x15: case 0x1D:
-                        case 0x25: case 0x2D: case 0x35: case 0x3D:
+                        case 0x25: case 0x2D: case 0x35:
                             subOp = (op >> 3) & 7;
                             wSrc = *(ushort*)(csBase + ip); ip += 2;
-                            wVal = ExecAlu16(subOp, gpr[0], wSrc);
-                            if (subOp != 7) gpr[0] = wVal;
+                            gpr[0] = ExecAlu16(subOp, gpr[0], wSrc);
                             break;
+                        case 0x3D: // CMP AX, imm16
+                        {
+                            wSrc = *(ushort*)(csBase + ip); ip += 2;
+                            ushort dst = gpr[0];
+                            int wide = dst - wSrc;
+                            wVal = (ushort)wide;
+                            Registers.CarryFlag = wide < 0;
+                            int x = dst ^ wSrc;
+                            Registers.OverflowFlag = ((x & (dst ^ wVal)) & 0x8000) != 0;
+                            Registers.AuxiliaryCarryFlag = ((x ^ wVal) & 0x10) != 0;
+                            EvalSzp16(wVal);
+                            break;
+                        }
 
                         // Group 1: 80, 82 (8-bit r/m8, imm8)
                         case 0x80: case 0x82:
@@ -1339,60 +1348,103 @@ namespace MBBSEmu.CPU
                             modrm = csBase[ip++];
                             subOp = (modrm >> 3) & 7;
                             if (subOp > 1) goto FallbackInstruction;
-                            ea = 0;
-                            segBase = null;
                             if (modrm >= 0xC0)
                             {
-                                bSrc = *GetReg8Ptr(gpr, modrm & 7);
+                                byte* regPtr = GetReg8Ptr(gpr, modrm & 7);
+                                *regPtr = subOp == 0 ? ExecInc8(*regPtr) : ExecDec8(*regPtr);
                             }
                             else
                             {
                                 ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
                                 bSrc = ReadEa8(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                WriteEa8(segBase, modrm, segOverride, ea, subOp == 0 ? ExecInc8(bSrc) : ExecDec8(bSrc), ipBeforeInstruction);
                             }
-                            bVal = subOp == 0 ? ExecInc8(bSrc) : ExecDec8(bSrc);
-                            if (modrm >= 0xC0) *GetReg8Ptr(gpr, modrm & 7) = bVal;
-                            else WriteEa8(segBase, modrm, segOverride, ea, bVal, ipBeforeInstruction);
                             break;
 
                         // Group 5 (FF): INC, DEC, CALL near/far, JMP near/far, PUSH
                         case 0xFF:
                             modrm = csBase[ip++];
                             subOp = (modrm >> 3) & 7;
-                            if (subOp == 3 || subOp == 5 || subOp == 7)
-                                goto FallbackInstruction;
-                            ea = 0;
-                            segBase = null;
-                            if (modrm < 0xC0)
-                            {
-                                ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
-                            }
                             switch (subOp)
                             {
                                 case 0: // INC r/m16
-                                    wSrc = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                    wVal = ExecInc16(wSrc);
-                                    if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
-                                    else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
+                                    if (modrm >= 0xC0)
+                                    {
+                                        gpr[modrm & 7] = ExecInc16(gpr[modrm & 7]);
+                                    }
+                                    else
+                                    {
+                                        ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
+                                        if (segBase != null && ea != 0xFFFF)
+                                        {
+                                            ushort* p = (ushort*)(segBase + ea);
+                                            *p = ExecInc16(*p);
+                                        }
+                                        else
+                                        {
+                                            wVal = ExecInc16(MemR16EaSlow(modrm, segOverride, ea, ipBeforeInstruction));
+                                            MemW16EaSlow(modrm, segOverride, ea, wVal, ipBeforeInstruction);
+                                        }
+                                    }
                                     break;
                                 case 1: // DEC r/m16
-                                    wSrc = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                    wVal = ExecDec16(wSrc);
-                                    if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
-                                    else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
+                                    if (modrm >= 0xC0)
+                                    {
+                                        gpr[modrm & 7] = ExecDec16(gpr[modrm & 7]);
+                                    }
+                                    else
+                                    {
+                                        ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
+                                        if (segBase != null && ea != 0xFFFF)
+                                        {
+                                            ushort* p = (ushort*)(segBase + ea);
+                                            *p = ExecDec16(*p);
+                                        }
+                                        else
+                                        {
+                                            wVal = ExecDec16(MemR16EaSlow(modrm, segOverride, ea, ipBeforeInstruction));
+                                            MemW16EaSlow(modrm, segOverride, ea, wVal, ipBeforeInstruction);
+                                        }
+                                    }
                                     break;
                                 case 2: // CALL near indirect
-                                    wVal = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                    if (modrm >= 0xC0)
+                                    {
+                                        wVal = gpr[modrm & 7];
+                                    }
+                                    else
+                                    {
+                                        ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
+                                        wVal = ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                    }
                                     gpr[4] -= 2; StackW16(ssBase, gpr[4], (ushort)ip, ipBeforeInstruction);
                                     ip = wVal;
                                     break;
                                 case 4: // JMP near indirect
-                                    ip = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                    if (modrm >= 0xC0)
+                                    {
+                                        ip = gpr[modrm & 7];
+                                    }
+                                    else
+                                    {
+                                        ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
+                                        ip = ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                    }
                                     break;
-                                default: // case 6: PUSH r/m16
-                                    wVal = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                case 6: // PUSH r/m16
+                                    if (modrm >= 0xC0)
+                                    {
+                                        wVal = gpr[modrm & 7];
+                                    }
+                                    else
+                                    {
+                                        ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
+                                        wVal = ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
+                                    }
                                     gpr[4] -= 2; StackW16(ssBase, gpr[4], wVal, ipBeforeInstruction);
                                     break;
+                                default:
+                                    goto FallbackInstruction;
                             }
                             break;
 
@@ -1522,9 +1574,12 @@ namespace MBBSEmu.CPU
 
                         case 0xCA: // RET far imm16
                         case 0xCB: // RET far
+                        {
                             wVal = op == 0xCA ? *(ushort*)(csBase + ip) : (ushort)0;
-                            ip = StackR16(ssBase, gpr[4], ipBeforeInstruction); gpr[4] += 2;
-                            wSrc = StackR16(ssBase, gpr[4], ipBeforeInstruction); gpr[4] += (ushort)(2 + wVal);
+                            ushort retIp = StackR16(ssBase, gpr[4], ipBeforeInstruction);
+                            wSrc = StackR16(ssBase, (ushort)(gpr[4] + 2), ipBeforeInstruction);
+                            gpr[4] += (ushort)(4 + wVal);
+                            ip = retIp;
                             Registers.CS = wSrc;
                             if (wSrc == 0xFFFF)
                             {
@@ -1535,6 +1590,7 @@ namespace MBBSEmu.CPU
                             csBase = GetSegPtr(wSrc);
                             if (csBase == null) goto CheckCsBase;
                             break;
+                        }
 
                         case 0x9A: // CALL FAR
                             wVal = *(ushort*)(csBase + ip); ip += 2;
@@ -1554,7 +1610,7 @@ namespace MBBSEmu.CPU
                                 Registers.SP = gpr[4]; Registers.BP = gpr[5]; Registers.SI = gpr[6]; Registers.DI = gpr[7];
                                 Registers.IP = ipBeforeInstruction;
                                 InstructionCounter += budget - rem + 1;
-                                _stateSynced = true;
+                                stateSynced = true;
 
                                 _invokeExternalFunctionDelegate?.Invoke(wSrc, wVal);
 
@@ -1563,16 +1619,20 @@ namespace MBBSEmu.CPU
                                 gpr[4] = Registers.SP; gpr[5] = Registers.BP; gpr[6] = Registers.SI; gpr[7] = Registers.DI;
                                 ip = Registers.IP;
                                 budget = rem - 1;
-                                _stateSynced = false;
+                                stateSynced = false;
                                 ssBase = GetSegPtr(Registers.SS);
 
                                 if (ip == ipBeforeInstruction && Registers.CS == csBeforeCall)
                                 {
                                     // Simulate LEAVE & RETF
-                                    gpr[4] = gpr[5];
-                                    gpr[5] = StackR16(ssBase, gpr[4], ipBeforeInstruction); gpr[4] += 2;
-                                    ip = StackR16(ssBase, gpr[4], ipBeforeInstruction); gpr[4] += 2;
-                                    Registers.CS = StackR16(ssBase, gpr[4], ipBeforeInstruction); gpr[4] += 2;
+                                    ushort leaveSp = gpr[5];
+                                    ushort savedBp = StackR16(ssBase, leaveSp, ipBeforeInstruction);
+                                    ushort retIp = StackR16(ssBase, (ushort)(leaveSp + 2), ipBeforeInstruction);
+                                    ushort retCs = StackR16(ssBase, (ushort)(leaveSp + 4), ipBeforeInstruction);
+                                    gpr[5] = savedBp;
+                                    ip = retIp;
+                                    Registers.CS = retCs;
+                                    gpr[4] = (ushort)(leaveSp + 6);
                                 }
 
                                 if (Registers.CS == 0xFFFF || Registers.Halt)
@@ -1620,6 +1680,28 @@ namespace MBBSEmu.CPU
                             if (--gpr[1] != 0) ip = (ushort)(ip + (sbyte)bVal);
                             break;
 
+                        case 0xE3: // JCXZ
+                            bVal = csBase[ip++];
+                            if (gpr[1] == 0) ip = (ushort)(ip + (sbyte)bVal);
+                            break;
+
+                        case 0x98: // CBW
+                            gpr[0] = (ushort)(short)(sbyte)(byte)gpr[0];
+                            break;
+
+                        case 0x99: // CWD
+                            gpr[2] = (gpr[0] & 0x8000) != 0 ? (ushort)0xFFFF : (ushort)0;
+                            break;
+
+                        case 0x9E: // SAHF
+                            bVal = (byte)(gpr[0] >> 8);
+                            Registers.SignFlag = (bVal & (byte)EnumFlags.SF) != 0;
+                            Registers.ParityFlag = (bVal & (byte)EnumFlags.PF) != 0;
+                            Registers.ZeroFlag = (bVal & (byte)EnumFlags.ZF) != 0;
+                            Registers.AuxiliaryCarryFlag = (bVal & (byte)EnumFlags.AF) != 0;
+                            Registers.CarryFlag = (bVal & (byte)EnumFlags.CF) != 0;
+                            break;
+
                         // ================= String Operations =================
                         case 0xA4: // MOVSB
                             segBase = segOverride < 0 ? dsBase : GetOverrideSegBase(segOverride);
@@ -1631,7 +1713,7 @@ namespace MBBSEmu.CPU
                                 gpr[7] = (ushort)(gpr[7] + subOp);
                                 break;
                             }
-                            MovsbSlow(segBase, esBase, segOverride, repPrefix, ipBeforeInstruction);
+                            MovsbSlow(gpr, segBase, esBase, segOverride, repPrefix, ipBeforeInstruction);
                             break;
 
                         case 0xA5: // MOVSW
@@ -1644,7 +1726,7 @@ namespace MBBSEmu.CPU
                                 gpr[7] = (ushort)(gpr[7] + subOp);
                                 break;
                             }
-                            MovswSlow(segBase, esBase, segOverride, repPrefix, ipBeforeInstruction);
+                            MovswSlow(gpr, segBase, esBase, segOverride, repPrefix, ipBeforeInstruction);
                             break;
 
                         case 0xAA: // STOSB
@@ -1655,7 +1737,7 @@ namespace MBBSEmu.CPU
                                 gpr[7] = (ushort)(gpr[7] + (Registers.DirectionFlag ? -1 : 1));
                                 break;
                             }
-                            StosbSlow(esBase, bVal, repPrefix, ipBeforeInstruction);
+                            StosbSlow(gpr, esBase, bVal, repPrefix, ipBeforeInstruction);
                             break;
 
                         case 0xAB: // STOSW
@@ -1666,7 +1748,7 @@ namespace MBBSEmu.CPU
                                 gpr[7] = (ushort)(gpr[7] + (Registers.DirectionFlag ? -2 : 2));
                                 break;
                             }
-                            StoswSlow(esBase, wVal, repPrefix, ipBeforeInstruction);
+                            StoswSlow(gpr, esBase, wVal, repPrefix, ipBeforeInstruction);
                             break;
 
                         // ================= Flags =================
@@ -1698,7 +1780,7 @@ namespace MBBSEmu.CPU
                     Registers.SP = gpr[4]; Registers.BP = gpr[5]; Registers.SI = gpr[6]; Registers.DI = gpr[7];
                     Registers.IP = ipBeforeInstruction;
                     InstructionCounter += budget - rem;
-                    _stateSynced = true;
+                    stateSynced = true;
 
                     do
                     {
@@ -1712,7 +1794,7 @@ namespace MBBSEmu.CPU
                     gpr[4] = Registers.SP; gpr[5] = Registers.BP; gpr[6] = Registers.SI; gpr[7] = Registers.DI;
                     ip = Registers.IP;
                     budget = rem;
-                    _stateSynced = false;
+                    stateSynced = false;
 
                     dsBase = GetSegPtr(Registers.DS);
                     ssBase = GetSegPtr(Registers.SS);
@@ -1728,7 +1810,7 @@ namespace MBBSEmu.CPU
             }
             catch
             {
-                SyncFromException(budget, rem);
+                SyncFromException(gpr, stateSynced, budget, rem);
                 throw;
             }
         }
@@ -3296,9 +3378,6 @@ namespace MBBSEmu.CPU
                 _ => throw new Exception("Unsupported Operation Size")
             };
 
-            //Clear Flags
-            Registers.CarryFlag = Registers.OverflowFlag = false;
-
             WriteToDestination(result);
         }
 
@@ -3324,6 +3403,7 @@ namespace MBBSEmu.CPU
             var destination = GetOperandValueUInt32(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt32(_currentInstruction.Op1Kind, EnumOperandType.Source);
             destination |= source;
+            Registers.CarryFlag = Registers.OverflowFlag = false;
             Flags_EvaluateSignZero(destination);
             return destination;
         }
@@ -3832,9 +3912,6 @@ namespace MBBSEmu.CPU
             };
 
             WriteToDestination(result);
-
-            //Clear Flags
-            Registers.CarryFlag = Registers.OverflowFlag = false;
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3860,6 +3937,7 @@ namespace MBBSEmu.CPU
             var source = GetOperandValueUInt32(_currentInstruction.Op1Kind, EnumOperandType.Source);
 
             destination &= source;
+            Registers.CarryFlag = Registers.OverflowFlag = false;
             Flags_EvaluateSignZero(destination);
             return destination;
         }
@@ -3876,9 +3954,6 @@ namespace MBBSEmu.CPU
             };
 
             WriteToDestination(result);
-
-            //Clear Flags
-            Registers.CarryFlag = Registers.OverflowFlag = false;
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3904,6 +3979,7 @@ namespace MBBSEmu.CPU
             var source = GetOperandValueUInt32(_currentInstruction.Op1Kind, EnumOperandType.Source);
 
             var result = destination ^ source;
+            Registers.CarryFlag = Registers.OverflowFlag = false;
             Flags_EvaluateSignZero(result);
             return result;
         }

@@ -156,7 +156,7 @@ namespace MBBSEmu.Memory
                 throw new Exception($"Segment with number {segmentNumber} already defined");
 
             var allocSize = size >= 0x10000 ? size + 16 : size;
-            var segmentMemory = GC.AllocateArray<byte>(allocSize, pinned: true);
+            var segmentMemory = GC.AllocateArray<byte>(allocSize, pinned: size >= 0x10000);
             _memorySegments[segmentNumber] = segmentMemory;
             _segmentLengths[segmentNumber] = size;
             _segmentPointers[segmentNumber] = size >= 0x10000
@@ -200,31 +200,7 @@ namespace MBBSEmu.Memory
             //Add the data to memory and record the segment offset in memory
             Array.Copy(segment.Data, 0, segmentMemory, 0, segment.Data.Length);
             _segmentPointers[segment.Ordinal] = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(segmentMemory));
-
-            if (segment.Flags.Contains(EnumSegmentFlags.Code))
-            {
-                //Decode the Segment
-                var instructionList = new InstructionList();
-                var codeReader = new ByteArrayCodeReader(segment.Data);
-                var decoder = Decoder.Create(16, codeReader);
-                decoder.IP = 0x0;
-
-                while (decoder.IP < (ulong)segment.Data.Length)
-                {
-                    decoder.Decode(out instructionList.AllocUninitializedElement());
-                }
-
-                _decompiledSegments[segment.Ordinal] = new Instruction[0x10000];
-                foreach (var i in instructionList)
-                {
-                    _decompiledSegments[segment.Ordinal][i.IP16] = i;
-                }
-            }
-            else
-            {
-                _decompiledSegments[segment.Ordinal] = null;
-            }
-
+            _decompiledSegments[segment.Ordinal] = null;
             _segments[segment.Ordinal] = segment;
         }
 
@@ -282,18 +258,15 @@ namespace MBBSEmu.Memory
         {
             //Decode directly from the live bytes at segment:instructionPointer (up to 15 bytes,
             //bounded by the remaining segment data) so modified code bytes are never stale
+            var segMem = _memorySegments[segment];
             var segLen = _segmentLengths[segment];
-            var remaining = segLen > 0 ? segLen - instructionPointer : 15;
-            var bytesToRead = (ushort)Math.Clamp(remaining, 0, 15);
-            _ = VirtualToPhysical(segment, instructionPointer).Slice(0, bytesToRead);
+            if (segMem == null || instructionPointer >= segLen)
+                throw new ArgumentOutOfRangeException(nameof(instructionPointer));
 
-            _codeReader.Reset(_memorySegments[segment], instructionPointer, instructionPointer + bytesToRead);
+            var end = Math.Min(segLen, instructionPointer + 15);
+            _codeReader.Reset(segMem, instructionPointer, end);
             _decoder.IP = instructionPointer;
             _decoder.Decode(out var outputInstruction);
-
-            if (_decompiledSegments[segment] != null)
-                _decompiledSegments[segment][instructionPointer] = outputInstruction;
-
             return outputInstruction;
         }
 

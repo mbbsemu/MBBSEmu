@@ -106,5 +106,71 @@ namespace MBBSEmu.Tests.CPU
             Assert.Equal(2, cpu.Registers.CS);
             Assert.Equal(0x0011, cpu.Registers.IP);
         }
+
+        [Fact]
+        public void CallFar_ReentrantRun_DoesNotCorruptOuterGprInStringOps()
+        {
+            var mem = new ProtectedModeMemoryCore(logger: null);
+            mem.AddSegment(1);
+            mem.AddSegment(2);
+            mem.AddSegment(3);
+            using var cpu = new CpuCore(logger: null);
+            cpu.Reset(mem, (ordinal, fn) =>
+            {
+                // Save caller state, run a nested subroutine on the same CpuCore, then restore state
+                ushort savedCs = cpu.CS, savedIp = cpu.IP, savedSp = cpu.SP, savedBp = cpu.BP;
+                ushort savedAx = cpu.AX, savedCx = cpu.CX, savedDi = cpu.DI, savedEs = cpu.ES;
+
+                cpu.Reset(0x8000);
+                cpu.CS = 2;
+                cpu.IP = 0;
+                cpu.Run();
+
+                cpu.Halt = false;
+                cpu.CS = savedCs;
+                cpu.IP = savedIp;
+                cpu.SP = savedSp;
+                cpu.BP = savedBp;
+                cpu.AX = savedAx;
+                cpu.CX = savedCx;
+                cpu.DI = savedDi;
+                cpu.ES = savedEs;
+                return ReadOnlySpan<byte>.Empty;
+            }, null, null);
+
+            // Inner routine at 2:0000: MOV AX, 0x9999; RETF
+            mem.SetArray(2, 0, new byte[] { 0xB8, 0x99, 0x99, 0xCB });
+
+            // Outer routine at 1:0000: CALL FAR 0xFFFE:0x0001, then REP STOSB (F3 AA), then HLT (F4)
+            mem.SetArray(1, 0, new byte[] { 0x9A, 0x01, 0x00, 0xFE, 0xFF, 0xF3, 0xAA, 0xF4 });
+
+            cpu.CS = 1;
+            cpu.ES = 3;
+            cpu.IP = 0;
+            cpu.AL = 0x5A;
+            cpu.DI = 0x0010;
+            cpu.CX = 8;
+
+            cpu.Run();
+
+            Assert.Equal(0, cpu.CX);
+            Assert.Equal(0x0018, cpu.DI);
+            for (ushort i = 0; i < 8; i++)
+                Assert.Equal(0x5A, mem.GetByte(3, (ushort)(0x0010 + i)));
+        }
+
+        [Fact]
+        public void Retf_FaultOnSecondPop_PreservesOriginalSp()
+        {
+            Reset();
+            mbbsEmuProtectedModeMemoryCore.AddSegment(1);
+            mbbsEmuCpuRegisters.CS = 1;
+            mbbsEmuCpuRegisters.SP = 0xFFFD; // First pop (IP at 0xFFFD..0xFFFE) succeeds; second pop (CS at 0xFFFF) faults
+            mbbsEmuCpuRegisters.IP = 0;
+            mbbsEmuMemoryCore.SetByte(1, 0, 0xCB); // RETF
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => mbbsEmuCpuCore.Run());
+            Assert.Equal(0xFFFD, mbbsEmuCpuRegisters.SP);
+        }
     }
 }

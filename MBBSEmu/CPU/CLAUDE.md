@@ -91,8 +91,8 @@ The x87 FPU uses a circular 8-slot stack stored in `CpuCore.FpuStack` (a `Float8
 ### Key Members
 
 - `Memory` (`IMemoryCore`) — the module's memory space
-- `_segments` (`byte**`) — pointer to the memory core's pinned segment base-pointer table (`AbstractMemoryCore.SegmentPointers`), or `null` for custom `IMemoryCore` implementations
-- `_realModeBase` (`byte*`) — pointer to the pinned 1 MB + 64 KB real-mode memory array (`RealModeMemoryCore.BasePointer`), or `null` in protected mode
+- `_segments` (`byte**`) — pointer to the memory core's pinned segment base-pointer table (`IMemoryCore.GetSegmentPointerTable()`), or `null` in real mode / custom `IMemoryCore` implementations
+- `_flatRealMemory` (`byte*`) — pointer to the pinned 1 MB + 64 KB real-mode memory array (`IMemoryCore.GetSegmentPointer(0)`), or `null` in protected mode
 - `_currentInstruction` (`Iced.Intel.Instruction`) — decoded instruction being executed in `TickFallback()`
 - `_currentOperationSize` — 1, 2, or 4 (determined from Op0 register size or memory size in `TickFallback()`)
 - `_invokeExternalFunctionDelegate` — callback for `CALL FAR` to segments >= 0xFF00
@@ -105,7 +105,7 @@ The x87 FPU uses a circular 8-slot stack stored in `CpuCore.FpuStack` (a `Float8
 
 The full `Reset(memoryCore, delegate, interruptHandlers, ioPortHandlers)` initializes all state:
 1. Stores the external function delegate and handler dictionaries
-2. Queries `memoryCore` for `AbstractMemoryCore.SegmentPointers` (`_segments`) and `RealModeMemoryCore.BasePointer` (`_realModeBase`)
+2. Queries `memoryCore` for `GetSegmentPointer(0)` (`_flatRealMemory` in real mode) or `GetSegmentPointerTable()` (`_segments` in protected mode)
 3. Zeros all registers
 4. Sets BP=SP=`STACK_BASE`, SS=`STACK_SEGMENT`, ES=0xFFFF
 5. Pushes `uint.MaxValue` (0xFFFFFFFF) as the end-of-execution sentinel — when `RETF` pops CS=0xFFFF, it sets `Halt=true`
@@ -121,11 +121,11 @@ Execution enters through one of three `ICpuCore` methods:
 
 #### 1. Fast Path (`Execute(long maxInstructions)`)
 
-`Execute` pins `&Registers._regs` into a local `CpuRegistersStruct* r` and caches the current `CS` segment pointer (`csPtr`) and `SS` stack pointer (`ssPtr`). When a fast segment pointer is available (`_realModeBase != null` in real mode, or `_segments[cs] != null` for full 64 KB protected-mode segments) and `IP < 0xFFF1`, `Execute` decodes and executes 16-bit integer instructions directly from raw bytes in a tight loop:
+`Execute` caches the 8 16-bit general-purpose registers in a stack-allocated `ushort* gpr = stackalloc ushort[8]` and caches the current `CS`, `DS`, `SS`, and `ES` segment pointers (`csBase`, `dsBase`, `ssBase`, `esBase`). When a fast segment pointer is available (`_flatRealMemory != null` in real mode, or `_segments[cs] != null` for full 64 KB protected-mode segments) and `IP <= 0xFFF0`, `Execute` decodes and executes 16-bit integer instructions directly from raw bytes in a tight loop:
 
-1. **Prefix scan**: Strips segment overrides (`26`/`2E`/`36`/`3E`), `REPNE`/`REPE` (`F2`/`F3`), and `LOCK` (`F0`), while enforcing the 15-byte x86 instruction length limit. If `66`/`67` (32-bit operand/address size) or an unknown prefix is encountered, routes to `Fallback`.
-2. **Inline opcode switch**: Dispatches directly on the primary opcode byte (`0x00..0xFF`) and ModR/M byte. Memory operands are resolved via `ResolveMem` (`ModRM` + displacement) and accessed directly through pinned segment pointers when the offset does not straddle `0xFFFF`, falling back to `Memory.Get*/Set*` otherwise.
-3. **State synchronization**: Before calling external delegates (`_invokeExternalFunctionDelegate`), software interrupts (`_interruptHandlers`), I/O ports (`_ioPortHandlers`), `TickFallback()`, or rethrowing an exception (`SyncFromException`), the loop writes back the current `IP`, `InstructionCounter`, and `_stateSynced = true` so external code and exception handlers always observe exact architectural state.
+1. **Prefix scan**: Strips segment overrides (`26`/`2E`/`36`/`3E`) and `REPNE`/`REPE` (`F2`/`F3`), while enforcing the 15-byte x86 instruction length limit. If `66`/`67`/`0F` or an unknown prefix is encountered, routes to `FallbackInstruction`.
+2. **Inline opcode switch**: Dispatches directly on the primary opcode byte (`0x00..0xFF`) and ModR/M byte. Memory operands are resolved via `CalcEa16` (`ModRM` + displacement) and accessed directly through pinned segment pointers when the offset does not straddle `0xFFFF`, falling back to `Memory.Get*/Set*` otherwise.
+3. **State synchronization**: Before calling external delegates (`_invokeExternalFunctionDelegate`), `TickFallback()`, or rethrowing an exception (`SyncFromException`), the loop writes back the current GPRs, `IP`, `InstructionCounter`, and `stateSynced = true` so external code and exception handlers always observe exact architectural state.
 
 #### 2. Fallback Path (`TickFallback()`)
 
@@ -154,12 +154,12 @@ The dispatch switch in `TickFallback()` has ~100 cases organized into two groups
 
 ### Shared Arithmetic, Shift, and Flag Helpers
 
-To guarantee identical flag and result semantics between the fast path (`Execute`) and the fallback path (`TickFallback` / `Op_*`), both paths call the same `[MethodImpl(AggressiveInlining)]` static/instance helpers:
+To guarantee identical flag and result semantics between the fast path (`Execute`) and the fallback path (`TickFallback` / `Op_*`), both paths call the same `[MethodImpl(AggressiveInlining)]` helpers:
 
-- `EvalSzp8(CpuRegistersStruct* r, byte res)` / `EvalSzp16(CpuRegistersStruct* r, ushort res)` — updates `ZeroFlag` and `SignFlag`
-- `ExecAlu8(CpuRegistersStruct* r, int op, byte dst, byte src)` / `ExecAlu16(CpuRegistersStruct* r, int op, ushort dst, ushort src)` — computes `ADD` (0), `OR` (1), `ADC` (2), `SBB` (3), `AND` (4), `SUB` (5), `XOR` (6), `CMP` (7) and updates `CF`, `OF`, `AF`, `ZF`, `SF`
+- `EvalSzp8(byte res)` / `EvalSzp16(ushort res)` — updates `ZeroFlag`, `SignFlag`, and `ParityFlag`
+- `ExecAlu8(int aluOp, byte dst, byte src)` / `ExecAlu16(int aluOp, ushort dst, ushort src)` — computes `ADD` (0), `OR` (1), `ADC` (2), `SBB` (3), `AND` (4), `SUB` (5), `XOR` (6), `CMP` (7) and updates `CF`, `OF`, `AF`, `ZF`, `SF`, `PF`
 - `ExecInc8/16`, `ExecDec8/16`, `ExecNeg8/16` — computes `INC`, `DEC` (preserving `CF`), and `NEG` with exact flags
-- `ExecShift8(CpuRegistersStruct* r, int subOp, byte dst, int count)` / `ExecShift16(...)` — masks `count & 0x1F` (returning `dst` with flags untouched when `0`) and computes `SHL` (4), `SHR` (5), `SAR` (7)
+- `ExecShift8(int subOp, byte bSrc, int count)` / `ExecShift16(int subOp, ushort wSrc, int count)` — computes `SHL` (4), `SHR` (5), `SAR` (7) with exact `CF`, `OF`, `ZF`, `SF`, `PF`
 
 ### Instruction Handler Pattern (Fallback Path)
 
@@ -184,8 +184,7 @@ private byte Op_Add_8(bool addCarry)
 {
     var destination = GetOperandValueUInt8(Op0Kind, Destination);
     var source = GetOperandValueUInt8(Op1Kind, Source);
-    fixed (CpuRegistersStruct* r = &Registers._regs)
-        return ExecAlu8(r, addCarry ? 2 : 0, destination, source);
+    return ExecAlu8(addCarry ? 2 : 0, destination, source);
 }
 ```
 
