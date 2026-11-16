@@ -1,4 +1,4 @@
-using Iced.Intel;
+﻿using Iced.Intel;
 using MBBSEmu.Disassembler.Artifacts;
 using MBBSEmu.Logging;
 using System;
@@ -23,6 +23,25 @@ namespace MBBSEmu.Memory
         private readonly Segment[] _segments = new Segment[0x10000];
         private readonly Instruction[][] _decompiledSegments = new Instruction[0x10000][];
 
+        private sealed class SegmentCodeReader : CodeReader
+        {
+            private byte[] _segment;
+            private int _position;
+            private int _end;
+
+            public void Reset(byte[] segment, int position, int end)
+            {
+                _segment = segment;
+                _position = position;
+                _end = end;
+            }
+
+            public override int ReadByte() => _position < _end ? _segment[_position++] : -1;
+        }
+
+        private readonly SegmentCodeReader _codeReader;
+        private readonly Decoder _decoder;
+
         public override byte** GetSegmentPointerTable() => _segmentPointers;
 
         private const ushort HEAP_BASE_SEGMENT = 0x1000; //0x1000->0x1FFF == 256MB
@@ -36,6 +55,8 @@ namespace MBBSEmu.Memory
         public ProtectedModeMemoryCore(IMessageLogger logger) : base(logger)
         {
             _segmentPointers = (byte**)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segmentPointerTable));
+            _codeReader = new SegmentCodeReader();
+            _decoder = Decoder.Create(16, _codeReader);
 
             //Add Segment 0 by default, stack segment
             AddSegment(0);
@@ -246,31 +267,33 @@ namespace MBBSEmu.Memory
         [MethodImpl(CompilerOptimizations)]
         public Instruction GetInstruction(ushort segment, ushort instructionPointer)
         {
-            var seg = _decompiledSegments[segment];
-            if (seg == null)
+            if (_memorySegments[segment] != null)
                 return Recompile(segment, instructionPointer);
-            return seg[instructionPointer];
+
+            var seg = _decompiledSegments[segment];
+            if (seg != null)
+                return seg[instructionPointer];
+
+            return Recompile(segment, instructionPointer);
         }
 
         [MethodImpl(CompilerOptimizations)]
         public Instruction Recompile(ushort segment, ushort instructionPointer)
         {
-            //If it wasn't able to decompile linear through the data, there might have been
-            //data in the path of the code that messed up decoding, in this case, we grab up to
-            //15 bytes (max x86 instruction length) bounded by the remaining segment data
+            //Decode directly from the live bytes at segment:instructionPointer (up to 15 bytes,
+            //bounded by the remaining segment data) so modified code bytes are never stale
             var segLen = _segmentLengths[segment];
             var remaining = segLen > 0 ? segLen - instructionPointer : 15;
             var bytesToRead = (ushort)Math.Clamp(remaining, 0, 15);
-            ReadOnlySpan<byte> segmentData = GetArray(segment, instructionPointer, bytesToRead);
-            var reader = new ByteArrayCodeReader(segmentData.ToArray());
-            var decoder = Decoder.Create(16, reader);
-            decoder.IP = instructionPointer;
-            decoder.Decode(out var outputInstruction);
+            _ = VirtualToPhysical(segment, instructionPointer).Slice(0, bytesToRead);
 
-            if (_decompiledSegments[segment] == null)
-                _decompiledSegments[segment] = new Instruction[0x10000];
+            _codeReader.Reset(_memorySegments[segment], instructionPointer, instructionPointer + bytesToRead);
+            _decoder.IP = instructionPointer;
+            _decoder.Decode(out var outputInstruction);
 
-            _decompiledSegments[segment][instructionPointer] = outputInstruction;
+            if (_decompiledSegments[segment] != null)
+                _decompiledSegments[segment][instructionPointer] = outputInstruction;
+
             return outputInstruction;
         }
 

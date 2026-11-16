@@ -1,4 +1,5 @@
 ﻿using FluentAssertions;
+using MBBSEmu.CPU;
 using MBBSEmu.DependencyInjection;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
@@ -140,6 +141,65 @@ namespace MBBSEmu.Tests.Memory
             (memoryCore as IMemoryCore).SetArray(ptr1, Encoding.ASCII.GetBytes(str + "\0"));
             Encoding.ASCII.GetString((memoryCore as IMemoryCore).GetString(ptr1, stripNull: true)).Should().Be(str);
             Encoding.ASCII.GetString((memoryCore as IMemoryCore).GetString(ptr2, stripNull: true)).Should().Be(str);
+        }
+
+        [Fact]
+        public void RealMode_GetMemorySegment_ReturnsLogicalLength()
+        {
+            var realMemory = new RealModeMemoryCore(logger: null);
+            Assert.Equal(RealModeMemoryCore.MAX_REAL_MODE_MEMORY + 65536, realMemory.GetMemorySegment(0).Length);
+        }
+
+        [Fact]
+        public void RealMode_WordAccessAt0xFFFF_WithNonZeroSegment_AccessesCorrectSegment()
+        {
+            var realMemory = new RealModeMemoryCore(logger: null);
+            using var cpu = new CpuCore(logger: null);
+            cpu.Reset(realMemory, null, null, null);
+            cpu.Registers.CS = 0x3000;
+            cpu.Registers.DS = 0x2000;
+            cpu.Registers.IP = 0;
+            cpu.Registers.AX = 0xBEEF;
+
+            // A3 FF FF (MOV [0xFFFF], AX), B8 00 00 (MOV AX, 0), A1 FF FF (MOV AX, [0xFFFF]), F4 (HLT)
+            realMemory.SetArray(0x3000, 0, new byte[]
+            {
+                0xA3, 0xFF, 0xFF,
+                0xB8, 0x00, 0x00,
+                0xA1, 0xFF, 0xFF,
+                0xF4
+            });
+
+            cpu.Run();
+
+            Assert.Equal(0xBEEF, cpu.Registers.AX);
+            Assert.Equal(0xBEEF, realMemory.GetWord(0x2000, 0xFFFF));
+            Assert.Equal(0x0000, realMemory.GetWord(0x0000, 0xFFFF));
+        }
+
+        [Fact]
+        public void RealMode_BoundaryStraddlingInstruction_ReadsLinearBytes_AndTruncatesIP()
+        {
+            var realModeMemory = new RealModeMemoryCore(logger: null);
+            using var cpu = new CpuCore(logger: null);
+            cpu.Reset(realModeMemory, null, null, null);
+            cpu.CS = 0x1000;
+            cpu.IP = 0xFFFF;
+
+            // Populate 1000:0000..0001 with 0x99, 0x99 and 1000:0002 with HLT (0xF4)
+            realModeMemory.SetByte(0x1000, 0x0000, 0x99);
+            realModeMemory.SetByte(0x1000, 0x0001, 0x99);
+            realModeMemory.SetByte(0x1000, 0x0002, 0xF4);
+
+            // Place MOV AX, 0x1234 (B8 34 12) straddling 1000:FFFF into the following linear bytes (2000:0000..0001)
+            realModeMemory.SetByte(0x1000, 0xFFFF, 0xB8);
+            realModeMemory.SetByte(0x2000, 0x0000, 0x34);
+            realModeMemory.SetByte(0x2000, 0x0001, 0x12);
+
+            cpu.Run();
+
+            Assert.Equal(0x1234, cpu.AX);
+            Assert.Equal(0x0003, cpu.IP);
         }
     }
 }

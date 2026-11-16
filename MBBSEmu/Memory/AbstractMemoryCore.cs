@@ -1,4 +1,4 @@
-using MBBSEmu.Logging;
+﻿using MBBSEmu.Logging;
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;

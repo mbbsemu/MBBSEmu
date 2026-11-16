@@ -1,4 +1,4 @@
-using Iced.Intel;
+﻿using Iced.Intel;
 using MBBSEmu.DOS.Interrupts;
 using MBBSEmu.Extensions;
 using MBBSEmu.Logging;
@@ -43,6 +43,29 @@ namespace MBBSEmu.CPU
         ///     Current Instruction being Executed
         /// </summary>
         private Instruction _currentInstruction;
+
+        //Debug Pointers
+
+        /// <summary>
+        ///     Pointer to the current instruction CS:IP (for debugging)
+        /// </summary>
+        private FarPtr _currentInstructionPointer { get; set; }
+
+        /// <summary>
+        ///     Pointer to the previous instruction CS:IP (for debugging)
+        /// </summary>
+        private FarPtr _previousInstructionPointer { get; set; }
+
+        /// <summary>
+        ///     Previous Location of a CALL into the current function
+        /// </summary>
+        private FarPtr _previousCallPointer { get; set; }
+
+        /// <summary>
+        ///     Defines if additional debug (disassembly, registers, etc.) is to be displayed with
+        ///     each instruction being executed
+        /// </summary>
+        private bool _showDebug { get; set; }
 
         /// <summary>
         ///     Initial Value of the ES Register
@@ -101,9 +124,12 @@ namespace MBBSEmu.CPU
         private readonly Dictionary<int, IInterruptHandler> _interruptHandlers = new();
         private readonly Dictionary<int, IIOPort> _ioPortHandlers = new();
 
-        private nint[] _localSegmentTable;
+        private List<List<FarPtr>> CPUDebugRanges = [];
+        private List<FarPtr> CPUBreakpoints = [];
+        private bool CPUDebugBreak = false;
+        private Dictionary<(FarPtr, ushort), byte[]> WatchedVariables = new();
+
         private byte** _segments;
-        private byte** _localSegments;
         private byte* _flatRealMemory;
 
         public CpuCore(IMessageLogger logger)
@@ -118,9 +144,7 @@ namespace MBBSEmu.CPU
 
         public void Dispose()
         {
-            _localSegments = null;
             _segments = null;
-            _localSegmentTable = null;
 
             foreach (var handler in _interruptHandlers.Values)
             {
@@ -146,6 +170,11 @@ namespace MBBSEmu.CPU
             InvokeExternalFunctionDelegate invokeExternalFunctionDelegate,
             IEnumerable<IInterruptHandler> interruptHandlers, IDictionary<int, IIOPort> ioPortHandlers)
         {
+            //Setup Debug Pointers
+            _currentInstructionPointer = FarPtr.Empty;
+            _previousInstructionPointer = FarPtr.Empty;
+            _previousCallPointer = FarPtr.Empty;
+
             //Setup Delegate Call
             _invokeExternalFunctionDelegate = invokeExternalFunctionDelegate;
 
@@ -175,24 +204,7 @@ namespace MBBSEmu.CPU
             else
             {
                 _flatRealMemory = null;
-                var table = memoryCore != null ? memoryCore.GetSegmentPointerTable() : null;
-                if (table != null)
-                {
-                    _segments = table;
-                }
-                else
-                {
-                    if (_localSegmentTable == null)
-                    {
-                        _localSegmentTable = GC.AllocateArray<nint>(0x10000, pinned: true);
-                        _localSegments = (byte**)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_localSegmentTable));
-                    }
-                    else
-                    {
-                        Array.Clear(_localSegmentTable, 0, _localSegmentTable.Length);
-                    }
-                    _segments = _localSegments;
-                }
+                _segments = memoryCore != null ? memoryCore.GetSegmentPointerTable() : null;
             }
 
             //Setup Registers
@@ -206,6 +218,52 @@ namespace MBBSEmu.CPU
             //These two values are the final values popped off on the routine's last RETF
             //Seeing a ushort.max for CS and IP tells the routine it's now done
             Push(uint.MaxValue);
+
+            //Setup Debug
+
+            /* ---------------------------
+             * ##    CPU Breakpoints    ##
+             * ---------------------------
+             * The below list specifies addresses where the CPU will be halted, allowing you to break operation and inspect.
+             * You can specify any number of offsets in any order. Because this will only work in DEBUG, and is evaluated
+             * during operation with each instruction, having a large number of breakpoints will slow down the CPU
+             */
+            CPUBreakpoints =
+            [
+                //Below would break the CPU at the CS:IP of 0x1:0x100
+                //new(0x1, 0x100)
+            ];
+
+            /* ---------------------------
+             * ##    CPU Debug Ranges   ##
+             * ---------------------------
+             * The below list specifies a list of address ranges where CPU debug information will be logged to the console
+             * for each executed instruction (including register debug information as well). Values must be in START->END
+             * order within their own pair, but pairs can be added to the list in any order.
+             */
+            CPUDebugRanges =
+            [
+                //[
+                //    new FarPtr(0x1, 0xD23),
+                //    new FarPtr(0x1, 0xD59)
+                //],
+                //[
+                //    new FarPtr(0x1, 0x44B),
+                //    new FarPtr(0x1, 0x475)
+                //]
+            ];
+
+            /* ---------------------------
+             * ##    Watched Memory     ##
+             * ---------------------------
+             * The below Dictionary specified the addresses that will be watched for changes between CPU ticks. This will
+             * assist in isolating any issues that might be occurring with memory corruption or in other areas of the code
+             * not currently being debugged.
+             */
+            WatchedVariables =
+            [
+                //{ (new FarPtr(0x9, 0x469), 2), null }
+            ];
         }
 
         /// <summary>
@@ -220,11 +278,6 @@ namespace MBBSEmu.CPU
         public void Reset(ushort stackBase)
         {
             EXTRA_SEGMENT = ushort.MaxValue;
-
-            if (_segments == _localSegments && _localSegmentTable != null)
-            {
-                Array.Clear(_localSegmentTable, 0, _localSegmentTable.Length);
-            }
 
             //Setup Registers
             Registers.BP = stackBase;
@@ -248,6 +301,12 @@ namespace MBBSEmu.CPU
         public ushort Pop()
         {
             var value = Memory.GetWord(Registers.SS, Registers.SP);
+
+#if DEBUG
+            if (_showDebug)
+                _logger.Debug($"Popped {value:X4} from {Registers.SP:X4}");
+#endif
+
             Registers.SP += 2;
             return value;
         }
@@ -260,6 +319,11 @@ namespace MBBSEmu.CPU
         public uint PopDWord()
         {
             var value = Memory.GetDWord(Registers.SS, Registers.SP);
+#if DEBUG
+            if (_showDebug)
+                _logger.Debug($"Popped {value:X8} from {Registers.SP:X4}");
+#endif
+
             Registers.SP += 4;
             return value;
         }
@@ -273,6 +337,11 @@ namespace MBBSEmu.CPU
         {
             Registers.SP -= 2;
             Memory.SetWord(Registers.SS, Registers.SP, value);
+
+#if DEBUG
+            if (_showDebug)
+                _logger.Debug($"Pushed {value:X4} to {Registers.SP:X4}");
+#endif
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -290,27 +359,42 @@ namespace MBBSEmu.CPU
         {
             Registers.SP -= 4;
             Memory.SetDWord(Registers.SS, Registers.SP, value);
+
+#if DEBUG
+            if (_showDebug)
+                _logger.Debug($"Pushed {value:X8} to {Registers.SP:X4}");
+#endif
         }
 
         /// <summary>
         ///     Runs the CPU until Halt is true
         /// </summary>
-        public void Run() => Execute(singleStep: false);
+        public void Run() => Execute(long.MaxValue);
+
+        /// <summary>
+        ///     Runs the CPU until Halt is true or the specified number of instructions have been executed
+        /// </summary>
+        /// <param name="maxInstructions"></param>
+        public void Run(long maxInstructions)
+        {
+            if (maxInstructions > 0)
+                Execute(maxInstructions);
+        }
 
         /// <summary>
         ///     Ticks the CPU one instruction
         /// </summary>
-        public void Tick() => Execute(singleStep: true);
+        public void Tick() => Execute(1);
 
         private bool _stateSynced;
         private ushort* _gpr;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void SyncFromException(long rem)
+        private void SyncFromException(long budget, long rem)
         {
             if (!_stateSynced)
             {
-                InstructionCounter -= rem - 1;
+                InstructionCounter += budget - rem + 1;
                 if (_gpr != null)
                 {
                     ushort* g = _gpr;
@@ -325,21 +409,7 @@ namespace MBBSEmu.CPU
         {
             if (_flatRealMemory != null)
                 return _flatRealMemory + (seg << 4);
-            byte* s = _segments != null ? _segments[seg] : null;
-            return s != null ? s : GetSegPtrSlow(seg);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private byte* GetSegPtrSlow(ushort seg)
-        {
-            if (Memory != null)
-            {
-                byte* s = Memory.GetSegmentPointer(seg);
-                if (s != null && _segments != null)
-                    _segments[seg] = s;
-                return s;
-            }
-            return null;
+            return _segments != null ? _segments[seg] : null;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -413,16 +483,7 @@ namespace MBBSEmu.CPU
             Registers.IP = ipBefore;
             _stateSynced = false;
             if (Memory != null)
-            {
-                byte* ptr = Memory.GetSegmentPointer(seg);
-                if (ptr != null)
-                {
-                    if (_segments != null)
-                        _segments[seg] = ptr;
-                    return ptr[off];
-                }
                 return Memory.GetByte(seg, off);
-            }
             ThrowGeneralProtectionFault(seg, off);
             return 0;
         }
@@ -434,13 +495,8 @@ namespace MBBSEmu.CPU
             _stateSynced = false;
             if (Memory != null)
             {
-                byte* ptr = Memory.GetSegmentPointer(seg);
-                if (ptr != null && (off != 0xFFFF || _flatRealMemory != null))
-                {
-                    if (_segments != null)
-                        _segments[seg] = ptr;
-                    return *(ushort*)(ptr + off);
-                }
+                if (_flatRealMemory != null)
+                    return *(ushort*)(_flatRealMemory + (seg << 4) + off);
                 return Memory.GetWord(seg, off);
             }
             ThrowGeneralProtectionFault(seg, off);
@@ -454,14 +510,6 @@ namespace MBBSEmu.CPU
             _stateSynced = false;
             if (Memory != null)
             {
-                byte* ptr = Memory.GetSegmentPointer(seg);
-                if (ptr != null)
-                {
-                    if (_segments != null)
-                        _segments[seg] = ptr;
-                    ptr[off] = val;
-                    return;
-                }
                 Memory.SetByte(seg, off, val);
                 return;
             }
@@ -475,12 +523,9 @@ namespace MBBSEmu.CPU
             _stateSynced = false;
             if (Memory != null)
             {
-                byte* ptr = Memory.GetSegmentPointer(seg);
-                if (ptr != null && (off != 0xFFFF || _flatRealMemory != null))
+                if (_flatRealMemory != null)
                 {
-                    if (_segments != null)
-                        _segments[seg] = ptr;
-                    *(ushort*)(ptr + off) = val;
+                    *(ushort*)(_flatRealMemory + (seg << 4) + off) = val;
                     return;
                 }
                 Memory.SetWord(seg, off, val);
@@ -678,7 +723,7 @@ namespace MBBSEmu.CPU
             return ea;
         }
 
-        private void Execute(bool singleStep)
+        private void Execute(long maxInstructions)
         {
             if (Memory == null)
             {
@@ -686,18 +731,25 @@ namespace MBBSEmu.CPU
                 return;
             }
 
+#if DEBUG
+            if (CPUBreakpoints.Count > 0 || CPUDebugRanges.Count > 0 || WatchedVariables.Count > 0)
+            {
+                while (!Registers.Halt && maxInstructions-- > 0)
+                {
+                    TickFallback();
+                }
+                return;
+            }
+#endif
+
             if (GetSegPtr(Registers.CS) == null)
             {
-                if (singleStep)
+                while (!Registers.Halt && maxInstructions > 0 && GetSegPtr(Registers.CS) == null)
                 {
                     TickFallback();
-                    return;
+                    maxInstructions--;
                 }
-                while (!Registers.Halt && GetSegPtr(Registers.CS) == null)
-                {
-                    TickFallback();
-                }
-                if (Registers.Halt)
+                if (Registers.Halt || maxInstructions == 0)
                     return;
             }
 
@@ -715,11 +767,11 @@ namespace MBBSEmu.CPU
             gpr[7] = Registers.DI;
             _gpr = gpr;
 
-            long rem = singleStep ? 1L : long.MaxValue;
+            long budget = maxInstructions;
+            long rem = budget;
             try
             {
                 int ip = Registers.IP;
-                InstructionCounter += rem;
                 _stateSynced = false;
 
                 byte* csBase = GetSegPtr(Registers.CS);
@@ -736,6 +788,7 @@ namespace MBBSEmu.CPU
 
                 do
                 {
+                StartInstruction:
                     ushort ipBeforeInstruction = (ushort)ip;
                     ip = ipBeforeInstruction;
                     if (ip > 0xFFF0 && _flatRealMemory == null)
@@ -753,7 +806,7 @@ namespace MBBSEmu.CPU
                         case 0x36: segOverride = 2; goto NextPrefix; // SS
                         case 0x3E: segOverride = 3; goto NextPrefix; // DS
                         case 0x66: case 0x67: case 0x0F: goto FallbackInstruction;
-                        case 0xF2: goto FallbackInstruction;         // REPNE
+                        case 0xF2: repPrefix = 1; goto NextPrefix;  // REPNE
                         case 0xF3: repPrefix = 2; goto NextPrefix;  // REP
 
                         case 0x90: // NOP
@@ -1113,23 +1166,13 @@ namespace MBBSEmu.CPU
                         case 0x40: case 0x41: case 0x42: case 0x43:
                         case 0x44: case 0x45: case 0x46: case 0x47:
                             subOp = op - 0x40;
-                            wVal = gpr[subOp];
-                            wSrc = (ushort)(wVal + 1);
-                            Registers.OverflowFlag = (wVal == 0x7FFF);
-                            Registers.AuxiliaryCarryFlag = (wSrc & 0xF) == 0;
-                            EvalSzp16(wSrc);
-                            gpr[subOp] = wSrc;
+                            gpr[subOp] = ExecInc16(gpr[subOp]);
                             break;
 
                         case 0x48: case 0x49: case 0x4A: case 0x4B:
                         case 0x4C: case 0x4D: case 0x4E: case 0x4F:
                             subOp = op - 0x48;
-                            wVal = gpr[subOp];
-                            wSrc = (ushort)(wVal - 1);
-                            Registers.OverflowFlag = (wVal == 0x8000);
-                            Registers.AuxiliaryCarryFlag = (wVal & 0xF) == 0;
-                            EvalSzp16(wSrc);
-                            gpr[subOp] = wSrc;
+                            gpr[subOp] = ExecDec16(gpr[subOp]);
                             break;
 
                         // Form 0: ALU r/m8, r8
@@ -1359,25 +1402,7 @@ namespace MBBSEmu.CPU
                                 ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
                                 wSrc = ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
                             }
-                            switch (subOp)
-                            {
-                                case 4: // SHL
-                                    Registers.CarryFlag = (wSrc & 0x8000) != 0;
-                                    wVal = (ushort)(wSrc << 1);
-                                    Registers.OverflowFlag = ((wVal ^ wSrc) & 0x8000) != 0;
-                                    break;
-                                case 5: // SHR
-                                    Registers.CarryFlag = (wSrc & 1) != 0;
-                                    wVal = (ushort)(wSrc >> 1);
-                                    Registers.OverflowFlag = (wSrc & 0x8000) != 0;
-                                    break;
-                                default: // case 7: SAR
-                                    Registers.CarryFlag = (wSrc & 1) != 0;
-                                    wVal = (ushort)((short)wSrc >> 1);
-                                    Registers.OverflowFlag = false;
-                                    break;
-                            }
-                            EvalSzp16(wVal);
+                            wVal = ExecShift16(subOp, wSrc, 1);
                             if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
                             else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                             break;
@@ -1406,50 +1431,14 @@ namespace MBBSEmu.CPU
                             if (op != 0xD3 && op != 0xC1)
                             {
                                 bSrc = (modrm >= 0xC0) ? *GetReg8Ptr(gpr, modrm & 7) : ReadEa8(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                switch (subOp)
-                                {
-                                    case 4: // SHL
-                                        Registers.CarryFlag = ((bSrc >> (8 - count)) & 1) != 0;
-                                        bVal = (byte)(bSrc << count);
-                                        if (count == 1) Registers.OverflowFlag = ((bVal ^ bSrc) & 0x80) != 0;
-                                        break;
-                                    case 5: // SHR
-                                        Registers.CarryFlag = ((bSrc >> (count - 1)) & 1) != 0;
-                                        bVal = (byte)(bSrc >> count);
-                                        if (count == 1) Registers.OverflowFlag = (bSrc & 0x80) != 0;
-                                        break;
-                                    default: // case 7: SAR
-                                        Registers.CarryFlag = (((sbyte)bSrc >> (count - 1)) & 1) != 0;
-                                        bVal = (byte)((sbyte)bSrc >> count);
-                                        if (count == 1) Registers.OverflowFlag = false;
-                                        break;
-                                }
-                                EvalSzp8(bVal);
+                                bVal = ExecShift8(subOp, bSrc, count);
                                 if (modrm >= 0xC0) *GetReg8Ptr(gpr, modrm & 7) = bVal;
                                 else WriteEa8(segBase, modrm, segOverride, ea, bVal, ipBeforeInstruction);
                             }
                             else
                             {
                                 wSrc = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                switch (subOp)
-                                {
-                                    case 4: // SHL
-                                        Registers.CarryFlag = ((wSrc >> (16 - count)) & 1) != 0;
-                                        wVal = (ushort)(wSrc << count);
-                                        if (count == 1) Registers.OverflowFlag = ((wVal ^ wSrc) & 0x8000) != 0;
-                                        break;
-                                    case 5: // SHR
-                                        Registers.CarryFlag = ((wSrc >> (count - 1)) & 1) != 0;
-                                        wVal = (ushort)(wSrc >> count);
-                                        if (count == 1) Registers.OverflowFlag = (wSrc & 0x8000) != 0;
-                                        break;
-                                    default: // case 7: SAR
-                                        Registers.CarryFlag = (((short)wSrc >> (count - 1)) & 1) != 0;
-                                        wVal = (ushort)((short)wSrc >> count);
-                                        if (count == 1) Registers.OverflowFlag = false;
-                                        break;
-                                }
-                                EvalSzp16(wVal);
+                                wVal = ExecShift16(subOp, wSrc, count);
                                 if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
                                 else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                             }
@@ -1472,19 +1461,7 @@ namespace MBBSEmu.CPU
                                 ea = CalcEa16(csBase, ref ip, gpr, modrm, segOverride, ssBase, dsBase, out segBase);
                                 bSrc = ReadEa8(segBase, modrm, segOverride, ea, ipBeforeInstruction);
                             }
-                            if (subOp == 0) // INC
-                            {
-                                bVal = (byte)(bSrc + 1);
-                                Registers.OverflowFlag = (bSrc == 0x7F);
-                                Registers.AuxiliaryCarryFlag = (bVal & 0xF) == 0;
-                            }
-                            else // DEC
-                            {
-                                bVal = (byte)(bSrc - 1);
-                                Registers.OverflowFlag = (bSrc == 0x80);
-                                Registers.AuxiliaryCarryFlag = (bSrc & 0xF) == 0;
-                            }
-                            EvalSzp8(bVal);
+                            bVal = subOp == 0 ? ExecInc8(bSrc) : ExecDec8(bSrc);
                             if (modrm >= 0xC0) *GetReg8Ptr(gpr, modrm & 7) = bVal;
                             else WriteEa8(segBase, modrm, segOverride, ea, bVal, ipBeforeInstruction);
                             break;
@@ -1505,19 +1482,13 @@ namespace MBBSEmu.CPU
                             {
                                 case 0: // INC r/m16
                                     wSrc = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                    wVal = (ushort)(wSrc + 1);
-                                    Registers.OverflowFlag = (wSrc == 0x7FFF);
-                                    Registers.AuxiliaryCarryFlag = (wVal & 0xF) == 0;
-                                    EvalSzp16(wVal);
+                                    wVal = ExecInc16(wSrc);
                                     if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
                                     else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                                     break;
                                 case 1: // DEC r/m16
                                     wSrc = (modrm >= 0xC0) ? gpr[modrm & 7] : ReadEa16(segBase, modrm, segOverride, ea, ipBeforeInstruction);
-                                    wVal = (ushort)(wSrc - 1);
-                                    Registers.OverflowFlag = (wSrc == 0x8000);
-                                    Registers.AuxiliaryCarryFlag = (wSrc & 0xF) == 0;
-                                    EvalSzp16(wVal);
+                                    wVal = ExecDec16(wSrc);
                                     if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
                                     else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                                     break;
@@ -1565,11 +1536,7 @@ namespace MBBSEmu.CPU
                                         else WriteEa8(segBase, modrm, segOverride, ea, bVal, ipBeforeInstruction);
                                         break;
                                     case 3: // NEG
-                                        bVal = (byte)-bSrc;
-                                        Registers.CarryFlag = (bSrc != 0);
-                                        Registers.OverflowFlag = (bSrc == 0x80);
-                                        Registers.AuxiliaryCarryFlag = (bSrc & 0xF) != 0;
-                                        EvalSzp8(bVal);
+                                        bVal = ExecNeg8(bSrc);
                                         if (modrm >= 0xC0) *GetReg8Ptr(gpr, modrm & 7) = bVal;
                                         else WriteEa8(segBase, modrm, segOverride, ea, bVal, ipBeforeInstruction);
                                         break;
@@ -1603,11 +1570,7 @@ namespace MBBSEmu.CPU
                                         else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                                         break;
                                     case 3: // NEG
-                                        wVal = (ushort)-wSrc;
-                                        Registers.CarryFlag = (wSrc != 0);
-                                        Registers.OverflowFlag = (wSrc == 0x8000);
-                                        Registers.AuxiliaryCarryFlag = (wSrc & 0xF) != 0;
-                                        EvalSzp16(wVal);
+                                        wVal = ExecNeg16(wSrc);
                                         if (modrm >= 0xC0) gpr[modrm & 7] = wVal;
                                         else WriteEa16(segBase, modrm, segOverride, ea, wVal, ipBeforeInstruction);
                                         break;
@@ -1701,7 +1664,7 @@ namespace MBBSEmu.CPU
                                 Registers.AX = gpr[0]; Registers.CX = gpr[1]; Registers.DX = gpr[2]; Registers.BX = gpr[3];
                                 Registers.SP = gpr[4]; Registers.BP = gpr[5]; Registers.SI = gpr[6]; Registers.DI = gpr[7];
                                 Registers.IP = ipBeforeInstruction;
-                                InstructionCounter -= rem - 1;
+                                InstructionCounter += budget - rem + 1;
                                 _stateSynced = true;
 
                                 _invokeExternalFunctionDelegate?.Invoke(wSrc, wVal);
@@ -1710,7 +1673,7 @@ namespace MBBSEmu.CPU
                                 gpr[0] = Registers.AX; gpr[1] = Registers.CX; gpr[2] = Registers.DX; gpr[3] = Registers.BX;
                                 gpr[4] = Registers.SP; gpr[5] = Registers.BP; gpr[6] = Registers.SI; gpr[7] = Registers.DI;
                                 ip = Registers.IP;
-                                InstructionCounter += rem - 1;
+                                budget = rem - 1;
                                 _stateSynced = false;
                                 ssBase = GetSegPtr(Registers.SS);
 
@@ -1845,13 +1808,13 @@ namespace MBBSEmu.CPU
                     Registers.AX = gpr[0]; Registers.CX = gpr[1]; Registers.DX = gpr[2]; Registers.BX = gpr[3];
                     Registers.SP = gpr[4]; Registers.BP = gpr[5]; Registers.SI = gpr[6]; Registers.DI = gpr[7];
                     Registers.IP = ipBeforeInstruction;
-                    InstructionCounter -= rem;
+                    InstructionCounter += budget - rem;
                     _stateSynced = true;
 
                     do
                     {
                         TickFallback();
-                        if (Registers.Halt || singleStep)
+                        if (Registers.Halt || --rem == 0)
                             return;
                     } while ((csBase = GetSegPtr(Registers.CS)) == null);
 
@@ -1859,24 +1822,24 @@ namespace MBBSEmu.CPU
                     gpr[0] = Registers.AX; gpr[1] = Registers.CX; gpr[2] = Registers.DX; gpr[3] = Registers.BX;
                     gpr[4] = Registers.SP; gpr[5] = Registers.BP; gpr[6] = Registers.SI; gpr[7] = Registers.DI;
                     ip = Registers.IP;
-                    rem = long.MaxValue;
-                    InstructionCounter += rem - 1;
+                    budget = rem;
                     _stateSynced = false;
 
                     dsBase = GetSegPtr(Registers.DS);
                     ssBase = GetSegPtr(Registers.SS);
                     esBase = GetSegPtr(Registers.ES);
+                    goto StartInstruction;
                 } while (--rem != 0);
 
             ExitHalt:
                 Registers.AX = gpr[0]; Registers.CX = gpr[1]; Registers.DX = gpr[2]; Registers.BX = gpr[3];
                 Registers.SP = gpr[4]; Registers.BP = gpr[5]; Registers.SI = gpr[6]; Registers.DI = gpr[7];
                 Registers.IP = (ushort)ip;
-                InstructionCounter -= rem;
+                InstructionCounter += budget - rem;
             }
             catch
             {
-                SyncFromException(rem);
+                SyncFromException(budget, rem);
                 throw;
             }
         }
@@ -1994,6 +1957,120 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private byte ExecShift8(int subOp, byte bSrc, int count)
+        {
+            byte bVal;
+            switch (subOp)
+            {
+                case 4: // SHL
+                    Registers.CarryFlag = ((bSrc >> (8 - count)) & 1) != 0;
+                    bVal = (byte)(bSrc << count);
+                    if (count == 1) Registers.OverflowFlag = ((bVal ^ bSrc) & 0x80) != 0;
+                    break;
+                case 5: // SHR
+                    Registers.CarryFlag = ((bSrc >> (count - 1)) & 1) != 0;
+                    bVal = (byte)(bSrc >> count);
+                    if (count == 1) Registers.OverflowFlag = (bSrc & 0x80) != 0;
+                    break;
+                default: // case 7: SAR
+                    Registers.CarryFlag = (((sbyte)bSrc >> (count - 1)) & 1) != 0;
+                    bVal = (byte)((sbyte)bSrc >> count);
+                    if (count == 1) Registers.OverflowFlag = false;
+                    break;
+            }
+            EvalSzp8(bVal);
+            return bVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort ExecShift16(int subOp, ushort wSrc, int count)
+        {
+            ushort wVal;
+            switch (subOp)
+            {
+                case 4: // SHL
+                    Registers.CarryFlag = ((wSrc >> (16 - count)) & 1) != 0;
+                    wVal = (ushort)(wSrc << count);
+                    if (count == 1) Registers.OverflowFlag = ((wVal ^ wSrc) & 0x8000) != 0;
+                    break;
+                case 5: // SHR
+                    Registers.CarryFlag = ((wSrc >> (count - 1)) & 1) != 0;
+                    wVal = (ushort)(wSrc >> count);
+                    if (count == 1) Registers.OverflowFlag = (wSrc & 0x8000) != 0;
+                    break;
+                default: // case 7: SAR
+                    Registers.CarryFlag = (((short)wSrc >> (count - 1)) & 1) != 0;
+                    wVal = (ushort)((short)wSrc >> count);
+                    if (count == 1) Registers.OverflowFlag = false;
+                    break;
+            }
+            EvalSzp16(wVal);
+            return wVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private byte ExecInc8(byte bSrc)
+        {
+            byte bVal = (byte)(bSrc + 1);
+            Registers.OverflowFlag = (bSrc == 0x7F);
+            Registers.AuxiliaryCarryFlag = (bVal & 0xF) == 0;
+            EvalSzp8(bVal);
+            return bVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort ExecInc16(ushort wSrc)
+        {
+            ushort wVal = (ushort)(wSrc + 1);
+            Registers.OverflowFlag = (wSrc == 0x7FFF);
+            Registers.AuxiliaryCarryFlag = (wVal & 0xF) == 0;
+            EvalSzp16(wVal);
+            return wVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private byte ExecDec8(byte bSrc)
+        {
+            byte bVal = (byte)(bSrc - 1);
+            Registers.OverflowFlag = (bSrc == 0x80);
+            Registers.AuxiliaryCarryFlag = (bSrc & 0xF) == 0;
+            EvalSzp8(bVal);
+            return bVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort ExecDec16(ushort wSrc)
+        {
+            ushort wVal = (ushort)(wSrc - 1);
+            Registers.OverflowFlag = (wSrc == 0x8000);
+            Registers.AuxiliaryCarryFlag = (wSrc & 0xF) == 0;
+            EvalSzp16(wVal);
+            return wVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private byte ExecNeg8(byte bSrc)
+        {
+            byte bVal = (byte)-bSrc;
+            Registers.CarryFlag = (bSrc != 0);
+            Registers.OverflowFlag = (bSrc == 0x80);
+            Registers.AuxiliaryCarryFlag = (bSrc & 0xF) != 0;
+            EvalSzp8(bVal);
+            return bVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort ExecNeg16(ushort wSrc)
+        {
+            ushort wVal = (ushort)-wSrc;
+            Registers.CarryFlag = (wSrc != 0);
+            Registers.OverflowFlag = (wSrc == 0x8000);
+            Registers.AuxiliaryCarryFlag = (wSrc & 0xF) != 0;
+            EvalSzp16(wVal);
+            return wVal;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EvalSzp8(byte res)
         {
             Registers.ZeroFlag = (res == 0);
@@ -2012,11 +2089,51 @@ namespace MBBSEmu.CPU
         /// <summary>
         ///     Fallback execution for unhandled, complex, or FPU instructions
         /// </summary>
-        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-        private void TickFallback()
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal void TickFallback()
         {
+#if DEBUG
+            _currentInstructionPointer.Offset = Registers.IP;
+            _currentInstructionPointer.Segment = Registers.CS;
+#endif
+
             _currentInstruction = Memory.GetInstruction(Registers.CS, Registers.IP);
             _currentOperationSize = GetCurrentOperationSize();
+
+#if DEBUG
+            //Evaluate Breakpoints
+            if (CPUBreakpoints.Contains(_currentInstructionPointer))
+                Debugger.Break();
+
+            //Evaluate Debug Ranges
+            if (CPUDebugRanges.Any(x => x[0] <= _currentInstructionPointer && x[1] >= _currentInstructionPointer))
+            {
+                _showDebug = true; //Set to log Register values to console after execution
+                _logger.Debug($"{Registers.CS:X4}:{_currentInstruction.IP16:X4} {_currentInstruction}");
+                foreach (var l in Registers.ToString().Split("\n"))
+                    _logger.Debug(l);
+                for (var i = 0; i < 8; i++)
+                    _logger.Debug($"FPU[{i}]: {FpuStack[i]} {(i == Registers.Fpu.GetStackTop() ? " <--" : string.Empty)}");
+            }
+            else
+            {
+                _showDebug = false;
+            }
+
+            //Evaluate Watched Variables
+            foreach (var (address, length) in WatchedVariables.Keys)
+            {
+                var value = Memory.GetArray(address.Segment, address.Offset, length);
+                if (WatchedVariables[(address, length)] == null || !value.SequenceEqual(WatchedVariables[(address, length)]))
+                {
+                    _logger.Debug($"Value Change @ {address} :: Old: {WatchedVariables[(address, length)]} :: New: {value.ToHexString()}");
+                    WatchedVariables[(address, length)] = value.ToArray();
+                }
+            }
+
+            _currentInstructionPointer.Offset = Registers.IP;
+            _currentInstructionPointer.Segment = Registers.CS;
+#endif
 
             InstructionCounter++;
 
@@ -2036,6 +2153,12 @@ namespace MBBSEmu.CPU
                     return;
                 case Mnemonic.Ret:
                     Op_Ret();
+                    return;
+                case Mnemonic.Jo:
+                    Op_Jo();
+                    return;
+                case Mnemonic.Jno:
+                    Op_Jno();
                     return;
                 case Mnemonic.Je:
                     Op_Je();
@@ -2482,7 +2605,22 @@ namespace MBBSEmu.CPU
                     throw new ArgumentOutOfRangeException($"Unsupported OpCode: {_currentInstruction.Mnemonic}");
             }
 
+#if DEBUG
+            _previousInstructionPointer.Offset = Registers.IP;
+            _previousInstructionPointer.Segment = Registers.CS;
+#endif
+
             Registers.IP += (ushort)_currentInstruction.Length;
+
+#if DEBUG
+            if (_showDebug)
+            {
+                //_logger.InfoRegisters(this);
+
+                if (CPUDebugBreak)
+                    Debugger.Break();
+            }
+#endif
         }
 
         /// <summary>
@@ -3244,38 +3382,12 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private byte Op_Neg_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            unchecked
-            {
-                var result = (byte)-destination;
-                Registers.CarryFlag = destination != 0;
-                Registers.AuxiliaryCarryFlag = ((destination ^ result) & 0x10) != 0;
-                //NEG is 0 - destination, so the operand is the source of the subtraction;
-                //OF is set only for 0x80, the value whose negation doesn't fit
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, source: destination);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Neg_8() =>
+            ExecNeg8(GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Neg_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            unchecked
-            {
-                var result = (ushort)-destination;
-                Registers.CarryFlag = destination != 0;
-                Registers.AuxiliaryCarryFlag = ((destination ^ result) & 0x10) != 0;
-                //NEG is 0 - destination, so the operand is the source of the subtraction;
-                //OF is set only for 0x8000, the value whose negation doesn't fit
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, source: destination);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Neg_16() =>
+            ExecNeg16(GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
         private uint Op_Neg_32()
@@ -3313,18 +3425,7 @@ namespace MBBSEmu.CPU
         {
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            unchecked
-            {
-                var borrowIn = Registers.CarryFlag ? 1 : 0;
-                var wideResult = destination - source - borrowIn;
-                var result = (byte)wideResult;
-
-                Registers.CarryFlag = wideResult < 0;
-                Registers.AuxiliaryCarryFlag = ((destination ^ source ^ result) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu8(3, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3332,19 +3433,7 @@ namespace MBBSEmu.CPU
         {
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-
-            unchecked
-            {
-                var borrowIn = Registers.CarryFlag ? 1 : 0;
-                var wideResult = destination - source - borrowIn;
-                var result = (ushort)wideResult;
-
-                Registers.CarryFlag = wideResult < 0;
-                Registers.AuxiliaryCarryFlag = ((destination ^ source ^ result) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu16(3, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3396,9 +3485,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-            destination |= source;
-            Flags_EvaluateSignZero(destination);
-            return destination;
+            return ExecAlu8(1, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3406,9 +3493,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-            destination |= source;
-            Flags_EvaluateSignZero(destination);
-            return destination;
+            return ExecAlu16(1, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -3642,10 +3727,14 @@ namespace MBBSEmu.CPU
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Sar()
         {
+            var count = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source) & 0x1F;
+            if (count == 0)
+                return;
+
             var result = _currentOperationSize switch
             {
-                1 => Op_Sar_8(),
-                2 => Op_Sar_16(),
+                1 => (ushort)Op_Sar_8(count),
+                2 => Op_Sar_16(count),
                 _ => throw new Exception("Unsupported Operation Size")
             };
 
@@ -3653,64 +3742,24 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Sar_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                // in order to inspect bits lost during shift when computing the carry flag, we
-                // extend the size of the operation first by shifting left and then shifting right.
-                // So result becomes 0xDDLL where DD is the value and LL are the lost bits.
-                // The container is sign-extended so the right shift is arithmetic and fills
-                // every vacated bit with the sign bit, as SAR requires for any count
-                var sresult = ((int)(sbyte)destination << 8) >> source;
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftArithmeticRight, (byte)(sresult & 0x80));
-
-                var result = (byte)((uint)sresult >> 8);
-
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftArithmeticRight, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Sar_8(int count) =>
+            ExecShift8(7, GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Sar_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                // in order to inspect bits lost during shift when computing the carry flag, we
-                // extend the size of the operation first by shifting left and then shifting right.
-                // So result becomes 0xDDDDLLLL where DDDD is the value and LLLL are the lost bits.
-                // The container is sign-extended so the right shift is arithmetic and fills
-                // every vacated bit with the sign bit, as SAR requires for any count
-                var sresult = ((int)(short)destination << 16) >> source;
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftArithmeticRight, (ushort)(sresult & 0x8000));
-
-                var result = (ushort)((uint)sresult >> 16);
-
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftArithmeticRight, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Sar_16(int count) =>
+            ExecShift16(7, GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Shr()
         {
+            var count = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source) & 0x1F;
+            if (count == 0)
+                return;
+
             var result = _currentOperationSize switch
             {
-                1 => Op_Shr_8(),
-                2 => Op_Shr_16(),
+                1 => (ushort)Op_Shr_8(count),
+                2 => Op_Shr_16(count),
                 _ => throw new Exception("Unsupported Operation Size")
             };
 
@@ -3718,59 +3767,25 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private byte Op_Shr_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                // in order to inspect bits lost during shift when computing the carry flag, we
-                // extend the size of the operation first by shifting left and then shifting right.
-                // So result becomes 0xDDLL where DD is the value and LL are the lost bits
-                var uresult = (ushort)((destination << 8) >> source);
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftRight, (byte)(uresult & 0x80));
-
-                var result = (byte)(uresult >> 8);
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftRight, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Shr_8(int count) =>
+            ExecShift8(5, GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Shr_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                // in order to inspect bits lost during shift when computing the carry flag, we
-                // extend the size of the operation first by shifting left and then shifting right.
-                // So result becomes 0xDDDDLLLL where DDDD is the value and LLLL are the lost bits
-                var uresult = ((uint)destination << 16) >> source;
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftRight, (ushort)(uresult & 0x8000));
-
-                var result = (ushort)(uresult >> 16);
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftRight, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Shr_16(int count) =>
+            ExecShift16(5, GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Shl()
         {
+            var count = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source) & 0x1F;
+            if (count == 0)
+                return;
+
             var result = _currentOperationSize switch
             {
-                1 => Op_Shl_8(),
-                2 => Op_Shl_16(),
-                4 => Op_Shl_32(),
+                1 => Op_Shl_8(count),
+                2 => Op_Shl_16(count),
+                4 => Op_Shl_32(count),
                 _ => throw new Exception("Unsupported Operation Size")
             };
 
@@ -3778,60 +3793,25 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private byte Op_Shl_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                var uresult = (ushort)(destination << (sbyte)source);
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftLeft, (ushort)(uresult & 0x100));
-
-                var result = (byte)uresult;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftLeft, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Shl_8(int count) =>
+            ExecShift8(4, GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Shl_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
-
-            unchecked
-            {
-                var uresult = (uint)(destination << source);
-                Flags_EvaluateCarry(EnumArithmeticOperation.ShiftLeft, uresult & 0x1_0000);
-
-                var result = (ushort)uresult;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftLeft, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Shl_16(int count) =>
+            ExecShift16(4, GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination), count);
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private uint Op_Shl_32()
+        private uint Op_Shl_32(int count)
         {
             var destination = GetOperandValueUInt32(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-            var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            source &= 0x1F;
 
             unchecked
             {
-                var uresult = (ulong)(((ulong)destination) << source);
+                var uresult = (ulong)destination << count;
                 Flags_EvaluateCarry(EnumArithmeticOperation.ShiftLeft, (uresult & 0x1_0000_0000) != 0 ? 1u : 0u);
 
                 var result = (uint)uresult;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftLeft, result, destination, source);
+                Flags_EvaluateOverflow(EnumArithmeticOperation.ShiftLeft, result, destination, (uint)count);
                 Flags_EvaluateSignZero(result);
                 return result;
             }
@@ -3957,36 +3937,12 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private byte Op_Inc_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-
-            unchecked
-            {
-                var result = (byte)(destination + 1);
-                //INC leaves CF untouched; AF is set when the low nibble wraps from 0xF to 0x0
-                Registers.AuxiliaryCarryFlag = (result & 0xF) == 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Addition, result, destination, 1);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Inc_8() =>
+            ExecInc8(GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Inc_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-
-            unchecked
-            {
-                var result = (ushort)(destination + 1);
-                //INC leaves CF untouched; AF is set when the low nibble wraps from 0xF to 0x0
-                Registers.AuxiliaryCarryFlag = (result & 0xF) == 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Addition, result, destination, 1);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Inc_16() =>
+            ExecInc16(GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
         private uint Op_Inc_32()
@@ -4019,36 +3975,12 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private byte Op_Dec_8()
-        {
-            var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-
-            unchecked
-            {
-                var result = (byte)(destination - 1);
-                //DEC leaves CF untouched; AF is set when the low nibble borrows from 0x0 to 0xF
-                Registers.AuxiliaryCarryFlag = (result & 0xF) == 0xF;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, 1);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private byte Op_Dec_8() =>
+            ExecDec8(GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
-        private ushort Op_Dec_16()
-        {
-            var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
-
-            unchecked
-            {
-                var result = (ushort)(destination - 1);
-                //DEC leaves CF untouched; AF is set when the low nibble borrows from 0x0 to 0xF
-                Registers.AuxiliaryCarryFlag = (result & 0xF) == 0xF;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, 1);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
-        }
+        private ushort Op_Dec_16() =>
+            ExecDec16(GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination));
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
         private uint Op_Dec_32()
@@ -4088,10 +4020,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            destination &= source;
-            Flags_EvaluateSignZero(destination);
-            return destination;
+            return ExecAlu8(4, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4099,10 +4028,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            destination &= source;
-            Flags_EvaluateSignZero(destination);
-            return destination;
+            return ExecAlu16(4, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4138,10 +4064,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            var result = (byte)(destination ^ source);
-            Flags_EvaluateSignZero(result);
-            return result;
+            return ExecAlu8(6, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4149,10 +4072,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            var result = (ushort)(destination ^ source);
-            Flags_EvaluateSignZero(result);
-            return result;
+            return ExecAlu16(6, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4164,6 +4084,32 @@ namespace MBBSEmu.CPU
             var result = destination ^ source;
             Flags_EvaluateSignZero(result);
             return result;
+        }
+
+        [MethodImpl(OpcodeCompilerOptimizations)]
+        private void Op_Jo()
+        {
+            if (Registers.OverflowFlag)
+            {
+                Registers.IP = _currentInstruction.Immediate16;
+            }
+            else
+            {
+                Registers.IP += (ushort)_currentInstruction.Length;
+            }
+        }
+
+        [MethodImpl(OpcodeCompilerOptimizations)]
+        private void Op_Jno()
+        {
+            if (!Registers.OverflowFlag)
+            {
+                Registers.IP = _currentInstruction.Immediate16;
+            }
+            else
+            {
+                Registers.IP += (ushort)_currentInstruction.Length;
+            }
         }
 
         [MethodImpl(OpcodeCompilerOptimizations)]
@@ -4497,16 +4443,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            unchecked
-            {
-                var result = (byte)(destination - source);
-                Flags_EvaluateCarry(EnumArithmeticOperation.Subtraction, result, destination);
-                Registers.AuxiliaryCarryFlag = ((destination ^ source ^ result) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu8(5, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4514,16 +4451,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            unchecked
-            {
-                var result = (ushort)(destination - source);
-                Flags_EvaluateCarry(EnumArithmeticOperation.Subtraction, result, destination);
-                Registers.AuxiliaryCarryFlag = ((destination ^ source ^ result) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Subtraction, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu16(5, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4566,19 +4494,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt8(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt8(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            unchecked
-            {
-                var carryIn = addCarry && Registers.CarryFlag ? 1 : 0;
-                var wideResult = destination + source + carryIn;
-                var result = (byte)wideResult;
-
-                Registers.CarryFlag = wideResult > byte.MaxValue;
-                Registers.AuxiliaryCarryFlag = (((source & 0xF) + (destination & 0xF) + carryIn) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Addition, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu8(addCarry ? 2 : 0, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4586,19 +4502,7 @@ namespace MBBSEmu.CPU
         {
             var destination = GetOperandValueUInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
             var source = GetOperandValueUInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
-
-            unchecked
-            {
-                var carryIn = addCarry && Registers.CarryFlag ? 1 : 0;
-                var wideResult = destination + source + carryIn;
-                var result = (ushort)wideResult;
-
-                Registers.CarryFlag = wideResult > ushort.MaxValue;
-                Registers.AuxiliaryCarryFlag = ((destination ^ source ^ result) & 0x10) != 0;
-                Flags_EvaluateOverflow(EnumArithmeticOperation.Addition, result, destination, source);
-                Flags_EvaluateSignZero(result);
-                return result;
-            }
+            return ExecAlu16(addCarry ? 2 : 0, destination, source);
         }
 
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
@@ -4630,10 +4534,39 @@ namespace MBBSEmu.CPU
                     Op_Imul_1operand();
                     return;
                 case 2:
-                    throw new NotImplementedException("IMUL with 2 Opcodes not implemented");
+                    Op_Imul_2operand();
+                    return;
                 case 3:
                     Op_Imul_3operand();
                     return;
+            }
+        }
+
+        [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
+        private void Op_Imul_2operand()
+        {
+            switch (_currentOperationSize)
+            {
+                case 2:
+                {
+                    var dst = GetOperandValueInt16(_currentInstruction.Op0Kind, EnumOperandType.Destination);
+                    var src = GetOperandValueInt16(_currentInstruction.Op1Kind, EnumOperandType.Source);
+                    var result = dst * src;
+                    Registers.OverflowFlag = Registers.CarryFlag = result is > short.MaxValue or < short.MinValue;
+                    WriteToDestination((ushort)result);
+                    return;
+                }
+                case 4:
+                {
+                    var dst = GetOperandValueInt32(_currentInstruction.Op0Kind, EnumOperandType.Destination);
+                    var src = GetOperandValueInt32(_currentInstruction.Op1Kind, EnumOperandType.Source);
+                    var result = (long)dst * src;
+                    Registers.OverflowFlag = Registers.CarryFlag = result is > int.MaxValue or < int.MinValue;
+                    WriteToDestination((uint)result);
+                    return;
+                }
+                default:
+                    throw new Exception("Unsupported Operation Size");
             }
         }
 
@@ -5026,6 +4959,9 @@ namespace MBBSEmu.CPU
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Call()
         {
+            _previousCallPointer.Segment = Registers.CS;
+            _previousCallPointer.Offset = Registers.IP;
+
             switch (_currentInstruction.Op0Kind)
             {
                 case OpKind.FarBranch16 when _currentInstruction.FarBranchSelector > 0xFF00:
@@ -5041,6 +4977,11 @@ namespace MBBSEmu.CPU
 
                         var csBeforeCall = Registers.CS;
                         var ipBeforeCall = Registers.IP;
+
+#if DEBUG
+                        if (_showDebug)
+                            _logger.Info($"CALL {_currentInstruction.FarBranchSelector:X4}:{_currentInstruction.Immediate16:X4}");
+#endif
 
                         _invokeExternalFunctionDelegate(_currentInstruction.FarBranchSelector,
                             _currentInstruction.Immediate16);
@@ -5064,6 +5005,11 @@ namespace MBBSEmu.CPU
 
                         Registers.CS = _currentInstruction.FarBranchSelector;
                         Registers.IP = _currentInstruction.FarBranch16;
+
+#if DEBUG
+                        if (_showDebug)
+                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
+#endif
                         break;
                     }
                 case OpKind.NearBranch16:
@@ -5072,12 +5018,23 @@ namespace MBBSEmu.CPU
                         //Push the IP of the **NEXT** instruction to the stack
                         Push((ushort)(Registers.IP + _currentInstruction.Length));
                         Registers.IP = _currentInstruction.NearBranch16;
+
+#if DEBUG
+                        if (_showDebug)
+                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
+#endif
                         break;
                     }
                 case OpKind.Register:
                     {
+                        var destinationOffset = Registers.GetValue(_currentInstruction.Op0Register);
                         Push((ushort)(Registers.IP + _currentInstruction.Length));
-                        Registers.IP = Registers.GetValue(_currentInstruction.Op0Register);
+                        Registers.IP = destinationOffset;
+
+#if DEBUG
+                        if (_showDebug)
+                            _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
+#endif
                         break;
                     }
                 case OpKind.Memory when _currentInstruction.IsCallFarIndirect:
@@ -5091,10 +5048,15 @@ namespace MBBSEmu.CPU
                         var offset = GetOperandOffset(OpKind.Memory);
                         if (_currentInstruction.IsCallNearIndirect)
                         {
-                            Push((ushort)(Registers.IP + _currentInstruction.Length));
                             var destinationOffset =
                                 Memory.GetWord(Registers.GetValue(_currentInstruction.MemorySegment), offset);
+                            Push((ushort)(Registers.IP + _currentInstruction.Length));
                             Registers.IP = destinationOffset;
+
+#if DEBUG
+                            if (_showDebug)
+                                _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
+#endif
                         }
                         else
                         {
@@ -5118,10 +5080,6 @@ namespace MBBSEmu.CPU
         [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
         private void Op_Call_CarFarIndirect_M16()
         {
-            //Far call with target offset at memory location
-            Push(Registers.CS);
-            Push((ushort)(Registers.IP + _currentInstruction.Length));
-
             var offset = GetOperandOffset(OpKind.Memory);
 
             //Detect if the Destination Pointer is an Exported Module or a location within the Module
@@ -5129,8 +5087,17 @@ namespace MBBSEmu.CPU
                 ? Memory.GetPointer(Registers.GetValue(_currentInstruction.MemorySegment), offset)
                 : new FarPtr(Registers.GetValue(_currentInstruction.MemorySegment), offset);
 
+            //Far call with target offset at memory location
+            Push(Registers.CS);
+            Push((ushort)(Registers.IP + _currentInstruction.Length));
+
             Registers.CS = destinationPointer.Segment;
             Registers.IP = destinationPointer.Offset;
+
+#if DEBUG
+            if (_showDebug)
+                _logger.Info($"CALL {Registers.CS:X4}:{Registers.IP:X4}");
+#endif
 
             //Loaded an Exported Function Delegate from Memory
             if (Registers.CS > 0xFF00)
@@ -5616,7 +5583,7 @@ namespace MBBSEmu.CPU
         [MethodImpl(OpcodeCompilerOptimizations)]
         private void Op_Stosb()
         {
-            if (IsRepInstruction() && !Registers.DirectionFlag && !_currentInstruction.HasRepnePrefix)
+            if (IsRepInstruction() && !Registers.DirectionFlag)
             {
                 var count = Registers.CX;
                 if ((uint)Registers.DI + count <= 0x10000)
@@ -5694,7 +5661,7 @@ namespace MBBSEmu.CPU
             {
                 action.Invoke();
                 Registers.CX--;
-                if ((_currentInstruction.HasRepePrefix && isRepeCompatible && !Registers.ZeroFlag) || (_currentInstruction.HasRepnePrefix && Registers.ZeroFlag))
+                if (isRepeCompatible && ((_currentInstruction.HasRepePrefix && !Registers.ZeroFlag) || (_currentInstruction.HasRepnePrefix && Registers.ZeroFlag)))
                     break;
             }
         }
@@ -6503,11 +6470,11 @@ namespace MBBSEmu.CPU
         private void Op_Movsb()
         {
             var srcSegment = Registers.GetValue(_currentInstruction.MemorySegment);
-            if (IsRepInstruction() && !Registers.DirectionFlag && !_currentInstruction.HasRepnePrefix)
+            if (IsRepInstruction() && !Registers.DirectionFlag)
             {
                 var count = Registers.CX;
                 if ((uint)Registers.SI + count <= 0x10000 && (uint)Registers.DI + count <= 0x10000 &&
-                    (srcSegment != Registers.ES || Registers.DI + count <= Registers.SI || Registers.SI + count <= Registers.DI))
+                    ((_flatRealMemory == null && srcSegment != Registers.ES) || Registers.DI + count <= Registers.SI || Registers.SI + count <= Registers.DI))
                 {
                     if (count > 0)
                     {
@@ -6548,12 +6515,12 @@ namespace MBBSEmu.CPU
         private void Op_Movsw()
         {
             var srcSegment = Registers.GetValue(_currentInstruction.MemorySegment);
-            if (IsRepInstruction() && !Registers.DirectionFlag && !_currentInstruction.HasRepnePrefix)
+            if (IsRepInstruction() && !Registers.DirectionFlag)
             {
                 var count = Registers.CX;
                 var byteCount = count * 2;
                 if (byteCount <= ushort.MaxValue && (uint)Registers.SI + byteCount <= 0x10000 && (uint)Registers.DI + byteCount <= 0x10000 &&
-                    (srcSegment != Registers.ES || Registers.DI + byteCount <= Registers.SI || Registers.SI + byteCount <= Registers.DI))
+                    ((_flatRealMemory == null && srcSegment != Registers.ES) || Registers.DI + byteCount <= Registers.SI || Registers.SI + byteCount <= Registers.DI))
                 {
                     if (count > 0)
                     {
@@ -7718,44 +7685,18 @@ namespace MBBSEmu.CPU
         }
 
         /// <summary>
-        ///     Evaluates and sets the value of both the Carry and Zero Flag based upon the specified result
+        ///     Evaluates and sets the value of Sign, Zero, and Parity Flags based upon the specified result
         /// </summary>
         /// <param name="result"></param>
-        [MethodImpl(OpcodeCompilerOptimizations)]
-        private void Flags_EvaluateSignZero(byte result)
-        {
-            Registers.ParityFlag = result.Parity();
-            if (result == 0)
-            {
-                Registers.SignFlag = false;
-                Registers.ZeroFlag = true;
-            }
-            else
-            {
-                Registers.ZeroFlag = false;
-                Registers.SignFlag = result.IsNegative();
-            }
-        }
+        [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
+        private void Flags_EvaluateSignZero(byte result) => EvalSzp8(result);
 
         /// <summary>
-        ///     Evaluates and sets the value of both the Carry and Zero Flag based upon the specified result
+        ///     Evaluates and sets the value of Sign, Zero, and Parity Flags based upon the specified result
         /// </summary>
         /// <param name="result"></param>
-        [MethodImpl(OpcodeCompilerOptimizations)]
-        private void Flags_EvaluateSignZero(ushort result)
-        {
-            Registers.ParityFlag = result.Parity();
-            if (result == 0)
-            {
-                Registers.SignFlag = false;
-                Registers.ZeroFlag = true;
-            }
-            else
-            {
-                Registers.ZeroFlag = false;
-                Registers.SignFlag = result.IsNegative();
-            }
-        }
+        [MethodImpl(OpcodeSubroutineCompilerOptimizations)]
+        private void Flags_EvaluateSignZero(ushort result) => EvalSzp16(result);
 
         /// <summary>
         ///     Evaluates and sets the value of both the Carry and Zero Flag based upon the specified result

@@ -1,4 +1,4 @@
-using Iced.Intel;
+﻿using Iced.Intel;
 using MBBSEmu.BIOS;
 using MBBSEmu.CPU;
 using MBBSEmu.Date;

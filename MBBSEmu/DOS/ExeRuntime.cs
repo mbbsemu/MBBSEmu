@@ -131,14 +131,13 @@ namespace MBBSEmu.DOS
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 new Win32VT100().Enable();
 
-            long ticks = 0;
             while (!Registers.Halt)
             {
-                //Programs drawing to video memory while they work (progress screens) are shown as they go
-                if ((++ticks & 0x3FFFF) == 0)
-                    _screen.Flush();
+                Cpu.Run(0x40000);
 
-                Cpu.Tick();
+                //Programs drawing to video memory while they work (progress screens) are shown as they go
+                if (!Registers.Halt)
+                    _screen.Flush();
             }
 
             _screen.Flush();

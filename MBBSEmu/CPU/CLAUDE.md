@@ -4,16 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This directory implements the emulated 16-bit x86 CPU core. It is the innermost execution loop of MBBSEmu — every instruction from every loaded module passes through `CpuCore.Tick()`. The CPU emulates the integer instruction set, the x87 FPU, flags, and stack operations. It delegates external function calls (to MAJORBBS, GALGSBL, etc.) via a callback delegate and dispatches software interrupts to registered handlers.
+This directory implements the emulated 16-bit x86 CPU core. It is the innermost execution loop of MBBSEmu — every instruction from every loaded module passes through `CpuCore.Run()` (or single-step `CpuCore.Tick()`). The CPU emulates the integer instruction set, the x87 FPU, flags, and stack operations using a dual-path execution engine: a pointer-based inline byte decoder (`Execute`) for the hot path, and an Iced.Intel-decoded fallback dispatcher (`TickFallback`) for FPU, 32-bit operand-size, boundary-straddling, and uncommon instructions. It delegates external function calls (to MAJORBBS, GALGSBL, etc.) via a callback delegate and dispatches software interrupts to registered handlers.
 
 ## Files
 
 | File | Lines | Purpose |
 |---|---|---|
-| `CPUCore.cs` | ~5,090 | Main execution engine: `Tick()` loop, instruction dispatch, all opcode handlers, operand extraction, flag evaluation |
+| `CPUCore.cs` | ~7,140 | Main execution engine: `Run()` / `Tick()` entry points, inline byte-decoding fast path (`Execute`), Iced.Intel fallback dispatcher (`TickFallback`), shared ALU/shift/flag helpers, all opcode handlers |
 | `CpuRegisters.cs` | 104 | Thin delegation wrapper: implements `ICpuRegisters` + `IFpuRegisters` by forwarding to `CpuRegistersStruct` |
 | `RegistersStructs.cs` | 558 | Low-level register storage: `CpuRegistersStruct` (explicit layout struct) + `FpuRegistersStruct` |
-| `ICpuCore.cs` | 47 | CPU interface: `Reset()`, `Tick()`, `Push()`, `Interrupt()` |
+| `ICpuCore.cs` | 60 | CPU interface: `Reset()`, `Tick()`, `Run()`, `Run(long maxInstructions)`, `Push()`, `Interrupt()` |
 | `ICpuRegisters.cs` | 85 | Register interfaces: `ICpuRegisters` (GPRs, segments, flags) + `IFpuRegisters` (FPU stack/control) |
 | `IIOPort.cs` | 9 | I/O port interface: `In(channel)` / `Out(channel, byte)` |
 | `EnumFlags.cs` | 74 | `[Flags]` enum for x86 FLAGS register bits (CF, PF, AF, ZF, SF, TF, IF, DF, OF, IOPL, NT) |
@@ -83,16 +83,18 @@ The x87 FPU uses a circular 8-slot stack stored in `CpuCore.FpuStack` (a `Float8
 
 - `STACK_BASE = 0xFFFE` — initial SP value
 - `STACK_SEGMENT = 0x0` — SS always 0
-- `OpcodeCompilerOptimizations = 0` — JIT hint on dispatch methods (deliberately no `AggressiveOptimization`)
-- `OpcodeSubroutineCompilerOptimizations = AggressiveInlining` — JIT hint on per-size sub-handlers
+- `OpcodeCompilerOptimizations = 0` — JIT hint on fallback dispatch methods (deliberately no `AggressiveOptimization`)
+- `OpcodeSubroutineCompilerOptimizations = AggressiveInlining` — JIT hint on per-size sub-handlers and shared ALU/shift/flag helpers
 
-`AggressiveOptimization` is deliberately not used: it opts a method out of tiered compilation and therefore out of Dynamic PGO, which is what lets the JIT devirtualize/inline the `IMemoryCore` calls in the hot path (measured 35-50% faster without it). Forced inlining on the main dispatch (`Tick()`, `GetOperandValue*`) is also avoided to keep them small; only the size-specific sub-handlers (e.g., `Op_Add_8`, `Op_Add_16`) are forced inline into their parent. `_currentInstruction`, `_currentOperationSize` and `Memory` are plain fields, not auto-properties, so the 32-byte `Instruction` struct is read in place rather than copied.
+`AggressiveOptimization` is used only on `Execute(long maxInstructions)` (the inline byte-decoding fast loop), which uses direct pinned memory pointers and register locals rather than virtual calls. On `TickFallback()` and `Op_*` handlers, `AggressiveOptimization` is deliberately omitted: it opts a method out of tiered compilation and therefore out of Dynamic PGO, which is what lets the JIT devirtualize/inline the `IMemoryCore` calls when the fallback path runs (e.g., FPU-heavy loops). Forced inlining on `TickFallback()` and `GetOperandValue*` is also avoided to keep them small; only the size-specific sub-handlers and shared helpers (`ExecAlu8/16`, `ExecShift8/16`, `EvalSzp8/16`, `Op_Add_8`, `Op_Add_16`, etc.) are forced inline. `_currentInstruction`, `_currentOperationSize` and `Memory` are plain fields, not auto-properties, so the 32-byte `Instruction` struct is read in place rather than copied.
 
 ### Key Members
 
 - `Memory` (`IMemoryCore`) — the module's memory space
-- `_currentInstruction` (`Iced.Intel.Instruction`) — decoded instruction being executed
-- `_currentOperationSize` — 1, 2, or 4 (determined from Op0 register size or memory size)
+- `_segments` (`byte**`) — pointer to the memory core's pinned segment base-pointer table (`AbstractMemoryCore.SegmentPointers`), or `null` for custom `IMemoryCore` implementations
+- `_realModeBase` (`byte*`) — pointer to the pinned 1 MB + 64 KB real-mode memory array (`RealModeMemoryCore.BasePointer`), or `null` in protected mode
+- `_currentInstruction` (`Iced.Intel.Instruction`) — decoded instruction being executed in `TickFallback()`
+- `_currentOperationSize` — 1, 2, or 4 (determined from Op0 register size or memory size in `TickFallback()`)
 - `_invokeExternalFunctionDelegate` — callback for `CALL FAR` to segments >= 0xFF00
 - `_interruptHandlers` (`Dictionary<int, IInterruptHandler>`) — software interrupt dispatch table
 - `_ioPortHandlers` (`Dictionary<int, IIOPort>`) — I/O port dispatch table
@@ -103,15 +105,39 @@ The x87 FPU uses a circular 8-slot stack stored in `CpuCore.FpuStack` (a `Float8
 
 The full `Reset(memoryCore, delegate, interruptHandlers, ioPortHandlers)` initializes all state:
 1. Stores the external function delegate and handler dictionaries
-2. Zeros all registers
-3. Sets BP=SP=`STACK_BASE`, SS=`STACK_SEGMENT`, ES=0xFFFF
-4. Pushes `uint.MaxValue` (0xFFFFFFFF) as the end-of-execution sentinel — when `RETF` pops CS=0xFFFF, it sets `Halt=true`
+2. Queries `memoryCore` for `AbstractMemoryCore.SegmentPointers` (`_segments`) and `RealModeMemoryCore.BasePointer` (`_realModeBase`)
+3. Zeros all registers
+4. Sets BP=SP=`STACK_BASE`, SS=`STACK_SEGMENT`, ES=0xFFFF
+5. Pushes `uint.MaxValue` (0xFFFFFFFF) as the end-of-execution sentinel — when `RETF` pops CS=0xFFFF, it sets `Halt=true`
 
 The lightweight `Reset()` / `Reset(stackBase)` overloads just reinitialize registers and the sentinel without changing the memory core or delegates. Used when reusing an ExecutionUnit for a new subroutine call within the same module.
 
-### Tick() — The Hot Loop
+### Dual-Path Execution: `Run()`, `Tick()`, `Execute()`, and `TickFallback()`
 
-Called repeatedly by the execution loop (`while (!Halt) cpu.Tick()`). Each call executes exactly one instruction:
+Execution enters through one of three `ICpuCore` methods:
+- **`Run()`** (`Execute(long.MaxValue)`) — runs continuously until `Registers.Halt` is set (used by `ExecutionUnit` for module execution)
+- **`Run(long maxInstructions)`** (`Execute(maxInstructions)`) — runs up to `maxInstructions` instructions or until `Registers.Halt` is set (used by `ExeRuntime` for batched execution between screen flushes and by `MBBSEmu.CPU.Benchmark`)
+- **`Tick()`** (`Execute(1)`) — executes a single instruction (used by unit tests and single-step callers)
+
+#### 1. Fast Path (`Execute(long maxInstructions)`)
+
+`Execute` pins `&Registers._regs` into a local `CpuRegistersStruct* r` and caches the current `CS` segment pointer (`csPtr`) and `SS` stack pointer (`ssPtr`). When a fast segment pointer is available (`_realModeBase != null` in real mode, or `_segments[cs] != null` for full 64 KB protected-mode segments) and `IP < 0xFFF1`, `Execute` decodes and executes 16-bit integer instructions directly from raw bytes in a tight loop:
+
+1. **Prefix scan**: Strips segment overrides (`26`/`2E`/`36`/`3E`), `REPNE`/`REPE` (`F2`/`F3`), and `LOCK` (`F0`), while enforcing the 15-byte x86 instruction length limit. If `66`/`67` (32-bit operand/address size) or an unknown prefix is encountered, routes to `Fallback`.
+2. **Inline opcode switch**: Dispatches directly on the primary opcode byte (`0x00..0xFF`) and ModR/M byte. Memory operands are resolved via `ResolveMem` (`ModRM` + displacement) and accessed directly through pinned segment pointers when the offset does not straddle `0xFFFF`, falling back to `Memory.Get*/Set*` otherwise.
+3. **State synchronization**: Before calling external delegates (`_invokeExternalFunctionDelegate`), software interrupts (`_interruptHandlers`), I/O ports (`_ioPortHandlers`), `TickFallback()`, or rethrowing an exception (`SyncFromException`), the loop writes back the current `IP`, `InstructionCounter`, and `_stateSynced = true` so external code and exception handlers always observe exact architectural state.
+
+#### 2. Fallback Path (`TickFallback()`)
+
+Instructions that are not handled inline by the fast loop route to `Fallback:`, which synchronizes `IP` and `InstructionCounter` and invokes `TickFallback()`:
+- x87 FPU instructions (`0xD8..0xDF`)
+- 32-bit operand/address size instructions (`0x66`/`0x67` prefixes)
+- Instructions starting at `IP >= 0xFFF1` (within 15 bytes of segment end, where decoding could straddle `0xFFFF`)
+- Segments without a full 64 KB raw pointer (e.g., `InstructionList`-only test segments or short segments)
+- Uncommon/complex opcodes (`ENTER`, `IRET`, `LOOP*`, `XLATB`, `SHLD`, `RCL`/`RCR`/`ROL`/`ROR`, `CMPS*`, `SCAS*`, `LODS*`, etc.)
+- `DEBUG` builds when `CPUBreakpoints`, `CPUDebugRanges`, or `WatchedVariables` are active
+
+`TickFallback()` executes a single instruction using `Iced.Intel`:
 
 ```
 1. Fetch:    _currentInstruction = Memory.GetInstruction(CS, IP)
@@ -121,27 +147,34 @@ Called repeatedly by the execution loop (`while (!Halt) cpu.Tick()`). Each call 
 5. Advance:  IP += instruction.Length  (unless handler already set IP)
 ```
 
-The dispatch switch at line 415 has ~100 cases organized into two groups:
-- **Control-flow instructions** (jumps, calls, returns, loops, iret) — handler sets IP directly, then `return` from Tick() to skip the IP increment
+In `ProtectedModeMemoryCore`, `GetInstruction(CS, IP)` decodes directly from the live byte array at `CS:IP` using a zero-allocation `SegmentCodeReader` and reusable `Iced.Intel.Decoder` when raw segment memory exists (ensuring self-modifying code and reused buffers are never stale), or reads from the pre-built `InstructionList` for instruction-only test segments.
+
+The dispatch switch in `TickFallback()` has ~100 cases organized into two groups:
+- **Control-flow instructions** (jumps, calls, returns, loops, iret) — handler sets IP directly, then `return` from `TickFallback()` to skip the IP increment
 - **Non-control-flow instructions** (arithmetic, logic, memory, FPU, string, I/O) — handler executes, then falls through to `IP += Length`
-
-**Why a giant switch and not a dictionary/delegate table:** The large `switch` on `Mnemonic` is intentional. When the .NET JIT compiles this to native code, it emits an optimized jump table — a single indexed jump instruction rather than a chain of comparisons or dictionary lookups. This makes dispatch O(1) with minimal overhead (one bounds check + indirect jump), which matters critically here since `Tick()` is the innermost loop of the entire emulator and executes for every single instruction. A `Dictionary<Mnemonic, Action>` approach would add delegate allocation, dictionary hashing, and indirect call overhead on every tick.
-
-Special case: `Mnemonic.INVALID` triggers `Memory.Recompile(CS, IP)` and re-dispatches via `goto Switch`. This handles memory that was modified after initial decompilation.
 
 ### Debug Infrastructure (DEBUG builds only)
 
-Three debug features are configured as hardcoded lists in `Reset()`:
+Three debug features are configured in `Reset()`:
 
 - **CPUBreakpoints** (`List<FarPtr>`) — if CS:IP matches, calls `Debugger.Break()`
 - **CPUDebugRanges** (`List<List<FarPtr>>`) — if CS:IP falls within a start..end pair, logs disassembly + register dump + FPU stack to console each tick
 - **WatchedVariables** (`Dictionary<(FarPtr, ushort), byte[]>`) — detects memory changes between ticks and logs them
 
-To use these during development, uncomment the example entries in `Reset()` and run in Debug configuration.
+In `DEBUG` builds, `Execute` checks whether any of `CPUBreakpoints`, `CPUDebugRanges`, or `WatchedVariables` is non-empty and automatically routes every instruction through `TickFallback()` so breakpoints, instruction trace ranges, and variable watches trigger on every instruction. Stack and `CALL` operations also log push/pop/call details when `_showDebug` is active.
 
-### Instruction Handler Pattern
+### Shared Arithmetic, Shift, and Flag Helpers
 
-Every ALU instruction follows the same structure:
+To guarantee identical flag and result semantics between the fast path (`Execute`) and the fallback path (`TickFallback` / `Op_*`), both paths call the same `[MethodImpl(AggressiveInlining)]` static/instance helpers:
+
+- `EvalSzp8(CpuRegistersStruct* r, byte res)` / `EvalSzp16(CpuRegistersStruct* r, ushort res)` — updates `ZeroFlag` and `SignFlag`
+- `ExecAlu8(CpuRegistersStruct* r, int op, byte dst, byte src)` / `ExecAlu16(CpuRegistersStruct* r, int op, ushort dst, ushort src)` — computes `ADD` (0), `OR` (1), `ADC` (2), `SBB` (3), `AND` (4), `SUB` (5), `XOR` (6), `CMP` (7) and updates `CF`, `OF`, `AF`, `ZF`, `SF`
+- `ExecInc8/16`, `ExecDec8/16`, `ExecNeg8/16` — computes `INC`, `DEC` (preserving `CF`), and `NEG` with exact flags
+- `ExecShift8(CpuRegistersStruct* r, int subOp, byte dst, int count)` / `ExecShift16(...)` — masks `count & 0x1F` (returning `dst` with flags untouched when `0`) and computes `SHL` (4), `SHR` (5), `SAR` (7)
+
+### Instruction Handler Pattern (Fallback Path)
+
+Every fallback ALU instruction delegates its 8-bit and 16-bit cases to the shared helpers (and handles 32-bit via `Flags_Evaluate*`):
 
 ```csharp
 // Top-level dispatcher (OpcodeCompilerOptimizations, no forced inlining)
@@ -162,15 +195,8 @@ private byte Op_Add_8(bool addCarry)
 {
     var destination = GetOperandValueUInt8(Op0Kind, Destination);
     var source = GetOperandValueUInt8(Op1Kind, Source);
-    unchecked
-    {
-        if (addCarry && Registers.CarryFlag) source++;
-        var result = (byte)(source + destination);
-        Flags_EvaluateCarry(Addition, result, destination, source);
-        Flags_EvaluateOverflow(Addition, result, destination, source);
-        Flags_EvaluateSignZero(result);
-        return result;
-    }
+    fixed (CpuRegistersStruct* r = &Registers._regs)
+        return ExecAlu8(r, addCarry ? 2 : 0, destination, source);
 }
 ```
 
@@ -357,8 +383,14 @@ Tests assemble small instruction sequences, execute them, and verify register/me
 
 ## Adding a New Instruction
 
-1. Add a new `case Mnemonic.XXX:` entry in the `Tick()` switch (control-flow → `return` section, or non-control-flow → `break` section)
-2. Create `Op_XXX()` method with `[MethodImpl(OpcodeCompilerOptimizations)]`
-3. If the instruction has size variants, create `Op_XXX_8()`, `Op_XXX_16()`, `Op_XXX_32()` with `[MethodImpl(OpcodeSubroutineCompilerOptimizations)]`
-4. Use `GetOperandValue*()` to read operands, compute result, call `Flags_Evaluate*()` as appropriate, call `WriteToDestination()` to store result
-5. Add tests in `MBBSEmu.Tests/CPU/XXX_Tests.cs` extending `CpuTestBase`
+1. **Always implement the `TickFallback()` path first** (required for instructions near `0xFFF1..0xFFFF`, `InstructionList`-only test segments, 32-bit prefixes, and `DEBUG` breakpoint/trace runs):
+   - Add a new `case Mnemonic.XXX:` entry in the `TickFallback()` switch (control-flow → `return` section, or non-control-flow → `break` section)
+   - Create `Op_XXX()` method with `[MethodImpl(OpcodeCompilerOptimizations)]`
+   - If the instruction has size variants, create `Op_XXX_8()`, `Op_XXX_16()`, `Op_XXX_32()` with `[MethodImpl(OpcodeSubroutineCompilerOptimizations)]`
+   - Use `GetOperandValue*()` to read operands, compute result, call `Flags_Evaluate*()` (or shared helpers like `ExecAlu8/16`, `ExecShift8/16`, `EvalSzp8/16`) as appropriate, and call `WriteToDestination()` to store result
+2. **If the instruction is a hot 16-bit integer opcode, also add it to the `Execute()` fast path**:
+   - Add the opcode byte case(s) to the `switch (op)` in `Execute(long maxInstructions)`
+   - Share any non-trivial arithmetic or flag logic via a `[MethodImpl(MethodImplOptions.AggressiveInlining)]` helper called by both `Execute()` and `Op_XXX()` so the two paths cannot diverge
+   - Ensure `ip` and `InstructionCounter` are synced before any external call or exception (`SyncFromException`)
+3. **Add unit tests in `MBBSEmu.Tests/CPU/XXX_Tests.cs` extending `CpuTestBase`**:
+   - Test both the fast path (`IP = 0`) and the fallback path (e.g., placing the instruction at `IP = 0xFFF2` or calling `TickFallback()`) to verify identical behavior across both execution engines

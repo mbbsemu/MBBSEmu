@@ -1,4 +1,4 @@
-using Iced.Intel;
+﻿using Iced.Intel;
 using MBBSEmu.Memory;
 using System;
 using System.IO;
@@ -70,7 +70,7 @@ namespace MBBSEmu.CPU.Benchmark
         private void RunThread()
         {
             while (_isRunning)
-                mbbsEmuCpuCore.Tick();
+                mbbsEmuCpuCore.Run(0x100000);
         }
 
         private void MonitorThread()

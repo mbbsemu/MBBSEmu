@@ -1,4 +1,4 @@
-using MBBSEmu.DOS.Interrupts;
+﻿using MBBSEmu.DOS.Interrupts;
 using MBBSEmu.Memory;
 using System;
 using System.Collections.Generic;
@@ -39,6 +39,12 @@ namespace MBBSEmu.CPU
         ///     Runs the CPU until Halt is true
         /// </summary>
         void Run();
+
+        /// <summary>
+        ///     Runs the CPU until Halt is true or the specified number of instructions have been executed
+        /// </summary>
+        /// <param name="maxInstructions"></param>
+        void Run(long maxInstructions);
 
         /// <summary>
         ///     Pushes the given word to the Stack
