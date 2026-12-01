@@ -173,5 +173,81 @@ namespace MBBSEmu.Tests.CPU
             // assert no change in source data
             mbbsEmuMemoryCore.GetArray(new MBBSEmu.Memory.FarPtr(2, 0x9000), 255).ToArray().Should().BeEquivalentTo(FilledArray(255, 0));
         }
+
+        [Fact]
+        public void RepMovsb_And_RepMovsw_ForwardNonOverlapping_And_Overlapping()
+        {
+            Reset();
+            mbbsEmuProtectedModeMemoryCore.AddSegment(2);
+            mbbsEmuCpuRegisters.DS = 2;
+            mbbsEmuCpuRegisters.ES = 2;
+
+            // 1. Forward non-overlapping REP MOVSB (bulk-copy path)
+            for (ushort i = 0; i < 64; i++)
+                mbbsEmuMemoryCore.SetByte(2, i, (byte)(i + 1));
+
+            mbbsEmuCpuRegisters.SI = 0;
+            mbbsEmuCpuRegisters.DI = 0x100;
+            mbbsEmuCpuRegisters.CX = 64;
+            mbbsEmuCpuRegisters.DirectionFlag = false;
+
+            var instructions = new Assembler(16);
+            instructions.rep.movsb();
+            // 2. Forward overlapping REP MOVSB (DI = SI + 1, scalar propagation path)
+            instructions.mov(si, 0x200);
+            instructions.mov(di, 0x201);
+            instructions.mov(cx, 15);
+            instructions.rep.movsb();
+            // 3. Forward overlapping REP MOVSW (DI = SI + 2, scalar propagation path)
+            instructions.mov(si, 0x300);
+            instructions.mov(di, 0x302);
+            instructions.mov(cx, 7);
+            instructions.rep.movsw();
+            instructions.hlt();
+            CreateCodeSegment(instructions);
+
+            mbbsEmuMemoryCore.SetByte(2, 0x200, 0x5A);
+            mbbsEmuMemoryCore.SetWord(2, 0x300, 0xCAFE);
+
+            mbbsEmuCpuCore.Run();
+
+            for (ushort i = 0; i < 64; i++)
+                Assert.Equal((byte)(i + 1), mbbsEmuMemoryCore.GetByte(2, (ushort)(0x100 + i)));
+
+            for (ushort i = 0; i < 16; i++)
+                Assert.Equal(0x5A, mbbsEmuMemoryCore.GetByte(2, (ushort)(0x200 + i)));
+
+            for (ushort i = 0; i < 8; i++)
+                Assert.Equal(0xCAFE, mbbsEmuMemoryCore.GetWord(2, (ushort)(0x300 + i * 2)));
+        }
+
+        [Fact]
+        public void Movsb_Movsw_HonorSegmentOverride_And_SelfOverlap_InFallbackPath()
+        {
+            Reset();
+            mbbsEmuProtectedModeMemoryCore.AddSegment(1);
+            mbbsEmuProtectedModeMemoryCore.AddSegment(2);
+            mbbsEmuProtectedModeMemoryCore.AddSegment(3);
+            mbbsEmuCpuRegisters.CS = 1;
+            mbbsEmuCpuRegisters.DS = 2;
+            mbbsEmuCpuRegisters.ES = 3;
+            mbbsEmuCpuRegisters.DirectionFlag = false;
+
+            // Put 0x42 at ES:[0] (segment 3) and 0x99 at DS:[0] (segment 2)
+            mbbsEmuMemoryCore.SetByte(3, 0, 0x42);
+            mbbsEmuMemoryCore.SetByte(2, 0, 0x99);
+
+            // Place ES: REP MOVSB (26 F3 A4) at 0xFFF2 so it executes via TickFallback()
+            // With SI = 0, DI = 1, CX = 4 in segment 3 (self-overlapping RLE fill of 0x42 across bytes 1..4)
+            mbbsEmuCpuRegisters.SI = 0;
+            mbbsEmuCpuRegisters.DI = 1;
+            mbbsEmuCpuRegisters.CX = 4;
+            mbbsEmuCpuRegisters.IP = 0xFFF2;
+            mbbsEmuMemoryCore.SetArray(1, 0xFFF2, new byte[] { 0x26, 0xF3, 0xA4, 0xF4 });
+            mbbsEmuCpuCore.Run();
+
+            for (ushort i = 0; i < 5; i++)
+                Assert.Equal(0x42, mbbsEmuMemoryCore.GetByte(3, i));
+        }
     }
 }

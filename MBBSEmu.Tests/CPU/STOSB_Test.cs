@@ -72,5 +72,33 @@ namespace MBBSEmu.Tests.CPU
             Assert.Equal(1, mbbsEmuCpuRegisters.DI);
             Assert.Equal(0, mbbsEmuCpuRegisters.CX);
         }
+
+        [Theory]
+        [InlineData((ushort)0x0000)]
+        [InlineData((ushort)0xFFF2)]
+        public void RepneStosb_IgnoresZeroFlagTermination_InFastAndFallbackPaths(ushort startIp)
+        {
+            Reset();
+            mbbsEmuProtectedModeMemoryCore.AddSegment(1);
+            mbbsEmuProtectedModeMemoryCore.AddSegment(2);
+            mbbsEmuCpuRegisters.CS = 1;
+            mbbsEmuCpuRegisters.ES = 2;
+            mbbsEmuCpuRegisters.AL = 0x7F;
+            mbbsEmuCpuRegisters.DI = 0;
+            mbbsEmuCpuRegisters.CX = 4;
+            mbbsEmuCpuRegisters.ZeroFlag = true;
+            mbbsEmuCpuRegisters.DirectionFlag = false;
+            mbbsEmuCpuRegisters.IP = startIp;
+
+            // F2 AA (REPNE STOSB), F4 (HLT) — on x86, F2 on STOSB repeats CX times without checking ZF
+            mbbsEmuMemoryCore.SetArray(1, startIp, new byte[] { 0xF2, 0xAA, 0xF4 });
+            mbbsEmuCpuCore.Run();
+
+            Assert.Equal(0, mbbsEmuCpuRegisters.CX);
+            Assert.Equal(4, mbbsEmuCpuRegisters.DI);
+            for (ushort i = 0; i < 4; i++)
+                Assert.Equal(0x7F, mbbsEmuMemoryCore.GetByte(2, i));
+            Assert.Equal(0x00, mbbsEmuMemoryCore.GetByte(2, 4));
+        }
     }
 }

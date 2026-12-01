@@ -4,6 +4,7 @@ using MBBSEmu.Logging;
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Decoder = Iced.Intel.Decoder;
 
 namespace MBBSEmu.Memory
@@ -13,11 +14,35 @@ namespace MBBSEmu.Memory
     ///
     ///     Information of x86 Memory Segmentation: https://en.wikipedia.org/wiki/X86_memory_segmentation
     /// </summary>
-    public class ProtectedModeMemoryCore : AbstractMemoryCore, IMemoryCore
+    public unsafe class ProtectedModeMemoryCore : AbstractMemoryCore, IMemoryCore
     {
         private readonly byte[][] _memorySegments = new byte[0x10000][];
+        private readonly int[] _segmentLengths = new int[0x10000];
+        private readonly nint[] _segmentPointerTable = GC.AllocateArray<nint>(0x10000, pinned: true);
+        private readonly byte** _segmentPointers;
         private readonly Segment[] _segments = new Segment[0x10000];
         private readonly Instruction[][] _decompiledSegments = new Instruction[0x10000][];
+
+        private sealed class SegmentCodeReader : CodeReader
+        {
+            private byte[] _segment;
+            private int _position;
+            private int _end;
+
+            public void Reset(byte[] segment, int position, int end)
+            {
+                _segment = segment;
+                _position = position;
+                _end = end;
+            }
+
+            public override int ReadByte() => _position < _end ? _segment[_position++] : -1;
+        }
+
+        private readonly SegmentCodeReader _codeReader;
+        private readonly Decoder _decoder;
+
+        public override byte** GetSegmentPointerTable() => _segmentPointers;
 
         private const ushort HEAP_BASE_SEGMENT = 0x1000; //0x1000->0x1FFF == 256MB
         private FarPtr _nextHeapPointer = new FarPtr(HEAP_BASE_SEGMENT, 0);
@@ -29,6 +54,10 @@ namespace MBBSEmu.Memory
 
         public ProtectedModeMemoryCore(IMessageLogger logger) : base(logger)
         {
+            _segmentPointers = (byte**)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segmentPointerTable));
+            _codeReader = new SegmentCodeReader();
+            _decoder = Decoder.Create(16, _codeReader);
+
             //Add Segment 0 by default, stack segment
             AddSegment(0);
         }
@@ -104,6 +133,8 @@ namespace MBBSEmu.Memory
             base.Clear();
 
             Array.Clear(_memorySegments, 0, _memorySegments.Length);
+            Array.Clear(_segmentLengths, 0, _segmentLengths.Length);
+            Array.Clear(_segmentPointerTable, 0, _segmentPointerTable.Length);
             Array.Clear(_segments, 0, _segments.Length);
             Array.Clear(_decompiledSegments, 0, _decompiledSegments.Length);
 
@@ -124,7 +155,13 @@ namespace MBBSEmu.Memory
             if (_memorySegments[segmentNumber] != null)
                 throw new Exception($"Segment with number {segmentNumber} already defined");
 
-            _memorySegments[segmentNumber] = new byte[size];
+            var allocSize = size >= 0x10000 ? size + 16 : size;
+            var segmentMemory = GC.AllocateArray<byte>(allocSize, pinned: size >= 0x10000);
+            _memorySegments[segmentNumber] = segmentMemory;
+            _segmentLengths[segmentNumber] = size;
+            _segmentPointers[segmentNumber] = size >= 0x10000
+                ? (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(segmentMemory))
+                : null;
         }
 
         /// <summary>
@@ -135,6 +172,8 @@ namespace MBBSEmu.Memory
         {
             _realModeSegments.Remove(segment);
             _memorySegments[segment] = null;
+            _segmentLengths[segment] = 0;
+            _segmentPointers[segment] = null;
             _segments[segment] = null;
             _decompiledSegments[segment] = null;
         }
@@ -145,33 +184,23 @@ namespace MBBSEmu.Memory
         /// <param name="segment"></param>
         public void AddSegment(Segment segment)
         {
-            //Get Address for this Segment
-            var segmentMemory = new byte[0x10000];
+            //Get Address for this Segment, reusing existing buffer if already allocated
+            var segmentMemory = _memorySegments[segment.Ordinal];
+            if (segmentMemory == null || segmentMemory.Length < 0x10010)
+            {
+                segmentMemory = GC.AllocateArray<byte>(0x10010, pinned: true);
+                _memorySegments[segment.Ordinal] = segmentMemory;
+            }
+            else
+            {
+                Array.Clear(segmentMemory, 0, segmentMemory.Length);
+            }
+            _segmentLengths[segment.Ordinal] = 0x10000;
 
             //Add the data to memory and record the segment offset in memory
             Array.Copy(segment.Data, 0, segmentMemory, 0, segment.Data.Length);
-            _memorySegments[segment.Ordinal] = segmentMemory;
-
-            if (segment.Flags.Contains(EnumSegmentFlags.Code))
-            {
-                //Decode the Segment
-                var instructionList = new InstructionList();
-                var codeReader = new ByteArrayCodeReader(segment.Data);
-                var decoder = Decoder.Create(16, codeReader);
-                decoder.IP = 0x0;
-
-                while (decoder.IP < (ulong)segment.Data.Length)
-                {
-                    decoder.Decode(out instructionList.AllocUninitializedElement());
-                }
-
-                _decompiledSegments[segment.Ordinal] = new Instruction[0x10000];
-                foreach (var i in instructionList)
-                {
-                    _decompiledSegments[segment.Ordinal][i.IP16] = i;
-                }
-            }
-
+            _segmentPointers[segment.Ordinal] = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(segmentMemory));
+            _decompiledSegments[segment.Ordinal] = null;
             _segments[segment.Ordinal] = segment;
         }
 
@@ -212,26 +241,41 @@ namespace MBBSEmu.Memory
         /// <param name="instructionPointer"></param>
         /// <returns></returns>
         [MethodImpl(CompilerOptimizations)]
-        public Instruction GetInstruction(ushort segment, ushort instructionPointer) => _decompiledSegments[segment][instructionPointer];
+        public Instruction GetInstruction(ushort segment, ushort instructionPointer)
+        {
+            if (_memorySegments[segment] != null)
+                return Recompile(segment, instructionPointer);
+
+            var seg = _decompiledSegments[segment];
+            if (seg != null)
+                return seg[instructionPointer];
+
+            return Recompile(segment, instructionPointer);
+        }
 
         [MethodImpl(CompilerOptimizations)]
         public Instruction Recompile(ushort segment, ushort instructionPointer)
         {
-            //If it wasn't able to decompile linear through the data, there might have been
-            //data in the path of the code that messed up decoding, in this case, we grab up to
-            //6 bytes at the IP and decode the instruction manually. This works 9 times out of 10
-            ReadOnlySpan<byte> segmentData = GetArray(segment, instructionPointer, 6);
-            var reader = new ByteArrayCodeReader(segmentData.ToArray());
-            var decoder = Decoder.Create(16, reader);
-            decoder.IP = instructionPointer;
-            decoder.Decode(out var outputInstruction);
+            //Decode directly from the live bytes at segment:instructionPointer (up to 15 bytes,
+            //bounded by the remaining segment data) so modified code bytes are never stale
+            var segMem = _memorySegments[segment];
+            var segLen = _segmentLengths[segment];
+            if (segMem == null || instructionPointer >= segLen)
+                throw new ArgumentOutOfRangeException(nameof(instructionPointer));
 
-            _decompiledSegments[segment][instructionPointer] = outputInstruction;
+            var end = Math.Min(segLen, instructionPointer + 15);
+            _codeReader.Reset(segMem, instructionPointer, end);
+            _decoder.IP = instructionPointer;
+            _decoder.Decode(out var outputInstruction);
             return outputInstruction;
         }
 
         [MethodImpl(CompilerOptimizations)]
-        public override Span<byte> VirtualToPhysical(ushort segment, ushort offset) => _memorySegments[segment].AsSpan(offset);
+        public override unsafe byte* GetSegmentPointer(ushort segmentNumber) => _segmentPointers[segmentNumber];
+
+        [MethodImpl(CompilerOptimizations)]
+        public override Span<byte> VirtualToPhysical(ushort segment, ushort offset) =>
+            _memorySegments[segment].AsSpan(0, _segmentLengths[segment]).Slice(offset);
 
         /// <summary>
         ///     Allocates the specific number of Big Memory Blocks with the desired size
@@ -271,6 +315,7 @@ namespace MBBSEmu.Memory
             return realModeSegment;
         }
 
-        public ReadOnlySpan<byte> GetMemorySegment(ushort segment) => _memorySegments[segment];
+        public ReadOnlySpan<byte> GetMemorySegment(ushort segment) =>
+            _memorySegments[segment].AsSpan(0, _segmentLengths[segment]);
     }
 }

@@ -36,6 +36,17 @@ namespace MBBSEmu.CPU
         void Tick();
 
         /// <summary>
+        ///     Runs the CPU until Halt is true
+        /// </summary>
+        void Run();
+
+        /// <summary>
+        ///     Runs the CPU until Halt is true or the specified number of instructions have been executed
+        /// </summary>
+        /// <param name="maxInstructions"></param>
+        void Run(long maxInstructions);
+
+        /// <summary>
         ///     Pushes the given word to the Stack
         /// </summary>
         /// <param name="value"></param>

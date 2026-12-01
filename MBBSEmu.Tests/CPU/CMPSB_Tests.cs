@@ -95,5 +95,32 @@ namespace MBBSEmu.Tests.CPU
             mbbsEmuCpuRegisters.AuxiliaryCarryFlag.Should().Be(expectedAF);
             mbbsEmuCpuRegisters.ZeroFlag.Should().Be(expectedZF);
         }
+
+        [Fact]
+        public void Cmpsb_HonorsSegmentOverride_InFallbackPath()
+        {
+            Reset();
+            mbbsEmuProtectedModeMemoryCore.AddSegment(1);
+            mbbsEmuProtectedModeMemoryCore.AddSegment(2);
+            mbbsEmuProtectedModeMemoryCore.AddSegment(3);
+            mbbsEmuCpuRegisters.CS = 1;
+            mbbsEmuCpuRegisters.DS = 2;
+            mbbsEmuCpuRegisters.ES = 3;
+            mbbsEmuCpuRegisters.DirectionFlag = false;
+
+            mbbsEmuMemoryCore.SetByte(3, 0, 0x42);
+            mbbsEmuMemoryCore.SetByte(3, 1, 0x42);
+            mbbsEmuMemoryCore.SetByte(2, 0, 0x99);
+
+            // Test ES: CMPSB (26 A6) comparing ES:[SI] vs ES:[DI] when DS differs
+            mbbsEmuCpuRegisters.SI = 0;
+            mbbsEmuCpuRegisters.DI = 1;
+            mbbsEmuCpuRegisters.ZeroFlag = false;
+            mbbsEmuCpuRegisters.IP = 0;
+            mbbsEmuMemoryCore.SetArray(1, 0, new byte[] { 0x26, 0xA6, 0xF4 });
+            mbbsEmuCpuCore.Run();
+
+            Assert.True(mbbsEmuCpuRegisters.ZeroFlag);
+        }
     }
 }

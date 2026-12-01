@@ -70,7 +70,7 @@ namespace MBBSEmu.CPU.Benchmark
         private void RunThread()
         {
             while (_isRunning)
-                mbbsEmuCpuCore.Tick();
+                mbbsEmuCpuCore.Run(0x100000);
         }
 
         private void MonitorThread()
@@ -100,6 +100,10 @@ namespace MBBSEmu.CPU.Benchmark
                 realModeMemoryCore.SetArray(segmentOrdinal, 0, byteCode);
                 return;
             }
+
+            if (!protectedModeMemoryCore.HasSegment(segmentOrdinal))
+                protectedModeMemoryCore.AddSegment(segmentOrdinal);
+            protectedModeMemoryCore.SetArray(segmentOrdinal, 0, byteCode);
 
             //Decode the Segment
             var instructionList = new InstructionList();

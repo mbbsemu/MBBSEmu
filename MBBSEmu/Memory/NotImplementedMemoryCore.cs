@@ -132,5 +132,8 @@ namespace MBBSEmu.Memory
         {
 
         }
+
+        public virtual unsafe byte* GetSegmentPointer(ushort segment) => null;
+        public virtual unsafe byte** GetSegmentPointerTable() => null;
     }
 }
