@@ -225,6 +225,8 @@ namespace MBBSEmu.Tests.Memory
 
             (ptr + 16).IsFlat.Should().BeTrue();
             new FarPtr(ptr).IsFlat.Should().BeTrue();
+            (ptr + new FarPtr(0, 16)).IsFlat.Should().BeTrue();
+            (new FarPtr(0, 16) + ptr).IsFlat.Should().BeTrue();
         }
-}
+    }
 }

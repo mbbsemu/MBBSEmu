@@ -1281,6 +1281,7 @@ namespace MBBSEmu.HostProcess
                     dll.StateCode = (short)(_modules.Count * 10 + i);
 
                     var initExport = dll.PeFile.Exports.FirstOrDefault(x =>
+                        x.Rva != 0 &&
                         !string.IsNullOrEmpty(x.Name) &&
                         x.Name.StartsWith("_INIT__", StringComparison.OrdinalIgnoreCase));
                     if (initExport != null)
@@ -1312,9 +1313,9 @@ namespace MBBSEmu.HostProcess
                         var args = new Queue<uint>(new[] { 0u, 1u, dll.PeFile.LoadedImageBase });
                         var dllMainResult = module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
 
-                        //DllMain returning FALSE, or crashing (Execute32 disables the module), means the CRT isn't initialized:
-                        //running _INIT_ on top of that would only crash again against half-initialized state
-                        if (module.ModuleConfig.ModuleEnabled == false || dllMainResult.EAX == 0)
+                        //DllMain returning FALSE, or crashing (Execute32 sets LastExecutionCrashed and disables the module),
+                        //means the CRT isn't initialized: running _INIT_ on top of that would only crash again against half-initialized state
+                        if (module.LastExecutionCrashed || dllMainResult.EAX == 0)
                         {
                             module.ModuleConfig.ModuleEnabled = false;
                             throw new ModuleInitializationException(

@@ -143,7 +143,7 @@ namespace MBBSEmu.Memory
             if (segment > 0xFFFF)
                 throw new ArgumentException("Segment addition overflowed");
 #endif
-            return new FarPtr((ushort)segment, (ushort)(offset & 0xFFFF));
+            return new FarPtr((ushort)segment, (ushort)(offset & 0xFFFF)) { IsFlat = i.IsFlat || j.IsFlat };
         }
 
         /// <summary>

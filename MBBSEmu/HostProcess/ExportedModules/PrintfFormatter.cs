@@ -242,11 +242,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 {
                     switch (format[i])
                     {
-                        case (byte)'F':
+                        case (byte)'F' when !arguments.Is32Bit:
                             spec.Near = false;
                             i++;
                             break;
-                        case (byte)'N':
+                        case (byte)'N' when !arguments.Is32Bit:
                             spec.Near = true;
                             i++;
                             break;
@@ -256,6 +256,15 @@ namespace MBBSEmu.HostProcess.ExportedModules
                             break;
                         case (byte)'l':
                             spec.Size = arguments.Is32Bit && spec.Size == ArgumentSize.Long ? ArgumentSize.LongLong : ArgumentSize.Long;
+                            i++;
+                            break;
+                        case (byte)'j' when arguments.Is32Bit:
+                            spec.Size = ArgumentSize.LongLong;
+                            i++;
+                            break;
+                        case (byte)'z' when arguments.Is32Bit:
+                        case (byte)'t' when arguments.Is32Bit:
+                            spec.Size = ArgumentSize.Long;
                             i++;
                             break;
                         case (byte)'I' when arguments.Is32Bit:
@@ -347,6 +356,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                             break;
                         }
                     case 'f':
+                    case 'F':
                     case 'e':
                     case 'E':
                     case 'g':
@@ -583,14 +593,14 @@ namespace MBBSEmu.HostProcess.ExportedModules
 
             //With a precision the string doesn't need to be terminated, so only read up to maxLength bytes
             using var result = new MemoryStream(maxLength);
-            for (var n = 0; n < maxLength && pointer.Offset + n <= ushort.MaxValue; n++)
+            for (var n = 0; n < maxLength && (pointer.IsFlat ? (ulong)pointer.ToUInt32() + (uint)n <= uint.MaxValue : pointer.Offset + n <= ushort.MaxValue); n++)
             {
                 byte b;
                 try
                 {
                     b = memory.GetByte(pointer + n);
                 }
-                catch (Exception e) when (e is IndexOutOfRangeException or ArgumentOutOfRangeException)
+                catch (Exception e) when (e is IndexOutOfRangeException or ArgumentOutOfRangeException or AccessViolationException)
                 {
                     break;
                 }

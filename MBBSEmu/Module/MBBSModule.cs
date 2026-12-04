@@ -59,6 +59,12 @@ namespace MBBSEmu.Module
         private int _executionDepth;
 
         /// <summary>
+        ///     True when the most recent outermost Execute32 call terminated with an unhandled exception.
+        ///     Allows callers (e.g. MbbsHost.AddModule) to distinguish a DllMain crash from a pre-disabled module.
+        /// </summary>
+        internal bool LastExecutionCrashed { get; private set; }
+
+        /// <summary>
         ///     32-bit execution units currently running, innermost last. A nested Execute32 (a callback made while an
         ///     import is being serviced) starts its stack below the innermost unit's live ESP so it can't overlap the
         ///     caller's frames, however deep they are.
@@ -429,6 +435,8 @@ namespace MBBSEmu.Module
             ExecutionUnit executionUnit = null;
             var started = false;
             var depth = _executionDepth++;
+            if (depth == 0)
+                LastExecutionCrashed = false;
             try
             {
                 var entryVa = entryPoint.ToUInt32();
@@ -488,10 +496,12 @@ namespace MBBSEmu.Module
             {
                 // The crash in a nested execution was reported and the module disabled there; the outermost execution
                 // just stops, rather than its CPU running on with a bogus return value from the nested call
+                LastExecutionCrashed = true;
                 return new CpuRegisters { EAX = 1, Halt = true };
             }
             catch (Exception e)
             {
+                LastExecutionCrashed = true;
                 ModuleConfig.ModuleEnabled = false;
                 // A unit taken from the pool still holds its previous run's registers until this run starts
                 var registers = started ? executionUnit?.ModuleCpuRegisters : null;

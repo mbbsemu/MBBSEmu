@@ -212,24 +212,30 @@ namespace MBBSEmu.CPU
                     case 0xDA:
                     case 0xDE:
                     {
+                        var memDenormal = false;
                         var b = op switch
                         {
-                            0xD8 => Float80.FromSingle(mem.GetDWord32(ea), out _),
-                            0xDC => Float80.FromDouble(mem.GetQWord32(ea), out _),
+                            0xD8 => Float80.FromSingle(mem.GetDWord32(ea), out memDenormal),
+                            0xDC => Float80.FromDouble(mem.GetQWord32(ea), out memDenormal),
                             0xDA => Float80.FromInt64((int)mem.GetDWord32(ea)),
                             _ => Float80.FromInt64((short)mem.GetWord32(ea))
                         };
                         var st0 = St(0);
                         if (sub == 2 || sub == 3)
-                            FpuCompare(FpuStack[st0], b, sub == 3 ? 1 : 0, setEflags: false);
+                            FpuCompare(FpuStack[st0], b, sub == 3 ? 1 : 0, setEflags: false, unordered: false, memoryOperandDenormal: memDenormal);
                         else
-                            FpuArith(X87ArithKind[sub], st0, FpuStack[st0], b);
+                            FpuArith(X87ArithKind[sub], st0, FpuStack[st0], b, memDenormal);
                         return true;
                     }
                     case 0xD9:
                         switch (sub)
                         {
-                            case 0: FpuPush(Float80.FromSingle(mem.GetDWord32(ea), out _)); break;
+                            case 0:
+                            {
+                                var bits = mem.GetDWord32(ea);
+                                FpuPush(Float80.FromSingle(bits, ref Registers.Fpu.StatusWord));
+                                break;
+                            }
                             case 2: FpuStoreSingle(ea, FpuStack[St(0)]); break;
                             case 3: FpuStoreSingle(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
                             case 5: Registers.Fpu.ControlWord = mem.GetWord32(ea); break;
@@ -247,7 +253,12 @@ namespace MBBSEmu.CPU
                     case 0xDD:
                         switch (sub)
                         {
-                            case 0: FpuPush(Float80.FromDouble(mem.GetQWord32(ea), out _)); break;
+                            case 0:
+                            {
+                                var bits = mem.GetQWord32(ea);
+                                FpuPush(Float80.FromDouble(bits, ref Registers.Fpu.StatusWord));
+                                break;
+                            }
                             case 2: FpuStoreDouble(ea, FpuStack[St(0)]); break;
                             case 3: FpuStoreDouble(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
                             default: mem.SetWord32(ea, Registers.Fpu.StatusWord); break;
@@ -343,7 +354,7 @@ namespace MBBSEmu.CPU
                     if (sub != 5 && sub != 6)
                         return false;
                     p++;
-                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 0, setEflags: true);
+                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 0, setEflags: true, unordered: sub == 5);
                     return true;
                 case 0xDF: // FNSTSW AX; FUCOMIP / FCOMIP ST, ST(i)
                     if (modrm == 0xE0)
@@ -355,7 +366,7 @@ namespace MBBSEmu.CPU
                     if (sub != 5 && sub != 6)
                         return false;
                     p++;
-                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 1, setEflags: true);
+                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 1, setEflags: true, unordered: sub == 5);
                     return true;
                 default: // DA register forms (FCMOVcc, FUCOMPP)
                     return false;

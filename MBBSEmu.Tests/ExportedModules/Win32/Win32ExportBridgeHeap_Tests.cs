@@ -285,5 +285,71 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Action terminate = () => Call("TerminateProcess", true, 0xFFFFFFFF, 3);
             terminate.Should().Throw<InvalidOperationException>().WithMessage("*exit code 3*");
         }
-}
+
+        [Fact]
+        public void Sscanf_CLocaleWhitespace_And_HighBitLiterals()
+        {
+            // 0x85 (CP437 à) and 0xA0 (CP437 á) must NOT be treated as whitespace; format byte 0xA0 must match literally
+            var word = ScanBuffer(16);
+            var n = ScanBuffer(4);
+            var inputBytes = new byte[] { 0x85, (byte)'a', 0xA0, (byte)'7', 0 };
+            var fmtBytes = new byte[] { (byte)'%', (byte)'2', (byte)'s', 0xA0, (byte)'%', (byte)'d', 0 };
+            var inputPtr = _memory.Malloc((uint)inputBytes.Length).ToUInt32();
+            var fmtPtr = _memory.Malloc((uint)fmtBytes.Length).ToUInt32();
+            _memory.SetBytes32(inputPtr, inputBytes);
+            _memory.SetBytes32(fmtPtr, fmtBytes);
+
+            Call("sscanf", false, inputPtr, fmtPtr, word, n).Should().Be(2u);
+            _memory.GetBytes32(word, 3).ToArray().Should().Equal(0x85, (byte)'a', 0);
+            _memory.GetDWord32(n).Should().Be(7u);
+        }
+
+        [Fact]
+        public void Sscanf_PercentPercent_SkipsLeadingWhitespace_And_HexFloat()
+        {
+            var n = ScanBuffer(4);
+            Call("sscanf", false, CString("  %42"), CString("%%%d"), n).Should().Be(1u);
+            _memory.GetDWord32(n).Should().Be(42u);
+
+            var d = ScanBuffer(8);
+            Call("sscanf", false, CString("0x1.8p+1"), CString("%la"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(3.0);
+        }
+
+        [Fact]
+        public void VsprintfS_NullBuffer_ReturnsError()
+        {
+            var fmt = CString("abc");
+            Call("__stdio_common_vsprintf_s", false, 0, 0, 0, 10, fmt, 0, 0).Should().Be(0xFFFFFFFFu);
+        }
+
+        [Fact]
+        public void Tls_ValidAndInvalidSlots_UpdateLastError()
+        {
+            var idx = Call("TlsAlloc", true);
+            Call("SetLastError", true, 5);
+            Call("TlsGetValue", true, idx).Should().Be(0u);
+            Call("GetLastError", true).Should().Be(0u, "TlsGetValue clears LastError on a valid slot");
+
+            Call("TlsSetValue", true, idx, 0xCAFEBABEu).Should().Be(1u);
+            Call("TlsGetValue", true, idx).Should().Be(0xCAFEBABEu);
+            Call("TlsFree", true, idx).Should().Be(1u);
+
+            // Freed/unallocated slot must fail with ERROR_INVALID_PARAMETER (87)
+            Call("TlsSetValue", true, idx, 1).Should().Be(0u);
+            Call("GetLastError", true).Should().Be(87u);
+            Call("TlsFree", true, idx).Should().Be(0u);
+            Call("GetLastError", true).Should().Be(87u);
+        }
+
+        [Fact]
+        public void ThreadId_MatchesTeb_And_ProcessorFeaturesOmitMmx()
+        {
+            var tid = Call("GetCurrentThreadId", true);
+            tid.Should().Be(_memory.GetDWord32(Flat32MemoryCore.TEB_BASE + 0x24));
+
+            Call("IsProcessorFeaturePresent", true, 3).Should().Be(0u, "MMX is not implemented");
+            Call("IsProcessorFeaturePresent", true, 2).Should().Be(1u, "CMPXCHG8B is implemented");
+        }
+    }
 }

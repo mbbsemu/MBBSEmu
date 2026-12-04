@@ -250,8 +250,11 @@ namespace MBBSEmu.HostProcess.Structs
                 Byecnt = ext.byecnt;
                 Tckrst = ext.tckrst;
                 Tckonl = ext.tckonl;
-                Tspxt = ext.tspxt;
-                if (ext.baud != 0)
+                // ExtUser.tspxt is 1 byte while User32.Tspxt is 2 bytes: keep the high byte unless the low byte changed
+                if ((byte)Tspxt != ext.tspxt)
+                    Tspxt = ext.tspxt;
+                // Only promote ext.baud when it matches u.Baud (clamped to ushort), so a newer session change to u.Baud isn't clobbered
+                if (ext.baud != 0 && u.Baud == (ushort)Math.Min((uint)ext.baud, ushort.MaxValue))
                     Baud = (uint)ext.baud;
             }
         }

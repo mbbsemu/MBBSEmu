@@ -253,6 +253,8 @@ namespace MBBSEmu.CPU
         public ushort FS;
         [FieldOffset(60)]
         public ushort GS;
+        [FieldOffset(64)]
+        public uint EFlagsHigh;
 
         public ushort F()
         {
@@ -270,7 +272,7 @@ namespace MBBSEmu.CPU
             return f;
         }
 
-        public uint EF() => F();
+        public uint EF() => F() | EFlagsHigh;
 
         public void SetF(ushort flags)
         {
@@ -284,7 +286,12 @@ namespace MBBSEmu.CPU
             ParityFlag = flags.IsFlagSet((ushort)EnumFlags.PF);
         }
 
-        public void SetEF(uint flags) => SetF((ushort)flags);
+        public void SetEF(uint flags)
+        {
+            SetF((ushort)flags);
+            // Preserve modifiable upper EFLAGS bits: AC (bit 18) and ID (bit 21, used for CPUID detection)
+            EFlagsHigh = flags & 0x00240000u;
+        }
 
         /// <summary>
         ///     Gets Value based on the specified Register
@@ -463,6 +470,9 @@ namespace MBBSEmu.CPU
                 case Register.EDI:
                     EDI = value;
                     break;
+                case Register.EIP:
+                    EIP = value;
+                    break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(register), register, null);
             }
@@ -504,6 +514,7 @@ namespace MBBSEmu.CPU
             SS = 0;
             FS = 0;
             GS = 0;
+            EFlagsHigh = 0;
             Fpu.ControlWord = 0x37F;
             Fpu.StatusWord = 0;
             Fpu.SetStackTop(7);

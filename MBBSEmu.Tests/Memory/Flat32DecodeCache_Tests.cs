@@ -3,6 +3,7 @@ using Iced.Intel;
 using MBBSEmu.CPU;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
+using System;
 using System.IO;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
@@ -156,6 +157,27 @@ namespace MBBSEmu.Tests.Memory
             _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 3); a.ret(); }));
 
             Run().Should().Be(3u);
+        }
+
+        [Fact]
+        public void DecodeStraddlingUnmappedPage_DoesNotCacheInvalidInstruction()
+        {
+            // Place a 5-byte `mov eax, 0x12345678` starting 2 bytes before an unmapped page boundary
+            const uint addr = 0x1000FFFE;
+            _memory.EnsureRange(0x10000000, 0x10000);
+            var bytes = Assemble(a => { a.mov(eax, 0x12345678); }, addr);
+            _memory.SetBytes32(addr, bytes.AsSpan(0, 2));
+
+            var invalid = _memory.GetInstruction32(addr);
+            invalid.IsInvalid.Should().BeTrue();
+
+            // Now map the next page and write the remaining 3 bytes; decoding must succeed rather than return cached INVALID
+            _memory.EnsureRange(0x10010000, 0x10000);
+            _memory.SetBytes32(0x10010000, bytes.AsSpan(2));
+            var valid = _memory.GetInstruction32(addr);
+            valid.IsInvalid.Should().BeFalse();
+            valid.Mnemonic.Should().Be(Mnemonic.Mov);
+            valid.Immediate32.Should().Be(0x12345678u);
         }
     }
 }

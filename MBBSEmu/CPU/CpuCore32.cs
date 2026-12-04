@@ -83,6 +83,7 @@ namespace MBBSEmu.CPU
         {
             Registers.Zero();
             Registers.SetEF(0); // a pooled unit mustn't carry flags (DF in particular: the ABI requires DF=0 on entry) between runs
+            Registers.InterruptFlag = true;
             Array.Clear(_xmm, 0, _xmm.Length);
             _mxcsr = 0x1F80;
             Registers.ESP = stackTop;
@@ -94,15 +95,17 @@ namespace MBBSEmu.CPU
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Push(ushort value)
         {
-            Registers.ESP -= 2;
-            _memory.SetWord32(Registers.ESP, value);
+            var esp = Registers.ESP - 2;
+            _memory.SetWord32(esp, value);
+            Registers.ESP = esp;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushDWord(uint value)
         {
-            Registers.ESP -= 4;
-            _memory.SetDWord32(Registers.ESP, value);
+            var esp = Registers.ESP - 4;
+            _memory.SetDWord32(esp, value);
+            Registers.ESP = esp;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -223,6 +226,7 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Lea: Op_Lea(); break;
                 case Mnemonic.Xchg: Op_Xchg(); break;
                 case Mnemonic.Cmpxchg: Op_Cmpxchg(); break;
+                case Mnemonic.Cmpxchg8b: Op_Cmpxchg8b(); break;
                 case Mnemonic.Xadd: Op_Xadd(); break;
                 case Mnemonic.Bswap: Op_Bswap(); break;
                 case Mnemonic.Cbw: Registers.AX = (ushort)(sbyte)Registers.AL; break;
@@ -237,15 +241,18 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Popad: Op_Popad(); break;
                 case Mnemonic.Pusha: Op_Pusha(); break;
                 case Mnemonic.Popa: Op_Popa(); break;
-                case Mnemonic.Pushfd: PushDWord(Registers.EF() | 0x202u); break;
+                case Mnemonic.Pushfd: PushDWord(Registers.EF() | 0x0002u); break;
                 case Mnemonic.Popfd: Registers.SetEF(PopDWord()); break;
-                case Mnemonic.Pushf: Push((ushort)(Registers.F() | 0x202)); break;
+                case Mnemonic.Pushf: Push((ushort)(Registers.F() | 0x0002)); break;
                 case Mnemonic.Popf: Registers.SetF(PopWord()); break;
                 case Mnemonic.Enter: Op_Enter(); break;
                 case Mnemonic.Leave:
-                    Registers.ESP = Registers.EBP;
-                    Registers.EBP = PopDWord();
+                {
+                    var savedEbp = _memory.GetDWord32(Registers.EBP);
+                    Registers.ESP = Registers.EBP + 4;
+                    Registers.EBP = savedEbp;
                     break;
+                }
 
                 // --- ALU ---
                 case Mnemonic.Add: Op_Alu(0); break;
@@ -376,6 +383,16 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Nop:
                 case Mnemonic.Wait:
                 case Mnemonic.Pause:
+                case Mnemonic.Sfence:
+                case Mnemonic.Lfence:
+                case Mnemonic.Mfence:
+                case Mnemonic.Prefetcht0:
+                case Mnemonic.Prefetcht1:
+                case Mnemonic.Prefetcht2:
+                case Mnemonic.Prefetchnta:
+                case Mnemonic.Prefetchw:
+                case Mnemonic.Fnop:
+                case Mnemonic.Ffree:
                     break;
                 case Mnemonic.Cpuid: Op_Cpuid(); break;
                 case Mnemonic.Xgetbv:
@@ -419,7 +436,11 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Movapd:
                 case Mnemonic.Movdqu:
                 case Mnemonic.Movdqa:
+                case Mnemonic.Movntps:
+                case Mnemonic.Movntpd:
+                case Mnemonic.Movntdq:
                     Op_Sse_Mov128(); break;
+                case Mnemonic.Movnti: WriteOp32(0, ReadOp32(1)); break;
                 case Mnemonic.Movss: Op_Sse_Movss(); break;
                 case Mnemonic.Movq: Op_Sse_Movq(); break;
                 case Mnemonic.Movd: Op_Sse_Movd(); break;
@@ -443,6 +464,8 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Mulss: Op_Sse_ScalarFloat((a, b) => a * b); break;
                 case Mnemonic.Divss: Op_Sse_ScalarFloat((a, b) => a / b); break;
                 case Mnemonic.Sqrtss: Op_Sse_ScalarFloat((_, b) => MathF.Sqrt(b)); break;
+                case Mnemonic.Minss: Op_Sse_ScalarFloat((a, b) => a < b ? a : b); break;
+                case Mnemonic.Maxss: Op_Sse_ScalarFloat((a, b) => a > b ? a : b); break;
                 case Mnemonic.Comisd:
                 case Mnemonic.Ucomisd:
                     Op_Sse_Comisd(); break;
@@ -518,21 +541,56 @@ namespace MBBSEmu.CPU
                     });
                     (FpuStack[i0], FpuStack[i1]) = (FpuStack[i1], FpuStack[i0]);
                     break;
-                case Mnemonic.Fcom:
-                case Mnemonic.Fucom:
-                    Op_Fcom(0, setEflags: false); break;
-                case Mnemonic.Fcomp:
-                case Mnemonic.Fucomp:
-                    Op_Fcom(1, setEflags: false); break;
-                case Mnemonic.Fcompp:
-                case Mnemonic.Fucompp:
-                    Op_Fcom(2, setEflags: false); break;
-                case Mnemonic.Fcomi:
-                case Mnemonic.Fucomi:
-                    Op_Fcom(0, setEflags: true); break;
-                case Mnemonic.Fcomip:
-                case Mnemonic.Fucomip:
-                    Op_Fcom(1, setEflags: true); break;
+                case Mnemonic.Fcom: Op_Fcom(0, setEflags: false, unordered: false); break;
+                case Mnemonic.Fucom: Op_Fcom(0, setEflags: false, unordered: true); break;
+                case Mnemonic.Fcomp: Op_Fcom(1, setEflags: false, unordered: false); break;
+                case Mnemonic.Fucomp: Op_Fcom(1, setEflags: false, unordered: true); break;
+                case Mnemonic.Fcompp: Op_Fcom(2, setEflags: false, unordered: false); break;
+                case Mnemonic.Fucompp: Op_Fcom(2, setEflags: false, unordered: true); break;
+                case Mnemonic.Fcomi: Op_Fcom(0, setEflags: true, unordered: false); break;
+                case Mnemonic.Fucomi: Op_Fcom(0, setEflags: true, unordered: true); break;
+                case Mnemonic.Fcomip: Op_Fcom(1, setEflags: true, unordered: false); break;
+                case Mnemonic.Fucomip: Op_Fcom(1, setEflags: true, unordered: true); break;
+                case Mnemonic.Ftst:
+                    FpuCompare(FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)], Float80.Zero, 0, setEflags: false);
+                    break;
+                case Mnemonic.Fxam: Op_Fxam(); break;
+                case Mnemonic.Frndint:
+                {
+                    var st0r = Registers.Fpu.GetStackPointer(Register.ST0);
+                    FpuStack[st0r] = Float80.RoundToInteger(FpuStack[st0r], Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord);
+                    break;
+                }
+                case Mnemonic.Fprem:
+                {
+                    var st0p = Registers.Fpu.GetStackPointer(Register.ST0);
+                    var st1p = Registers.Fpu.GetStackPointer(Register.ST1);
+                    FpuStack[st0p] = Float80.PartialRemainder(FpuStack[st0p], FpuStack[st1p], ref Registers.Fpu.StatusWord);
+                    break;
+                }
+                case Mnemonic.Fscale:
+                {
+                    var st0sc = Registers.Fpu.GetStackPointer(Register.ST0);
+                    var st1sc = Registers.Fpu.GetStackPointer(Register.ST1);
+                    FpuStack[st0sc] = Float80.Scale(FpuStack[st0sc], FpuStack[st1sc], Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord);
+                    break;
+                }
+                case Mnemonic.Fxtract:
+                {
+                    var st0x = Registers.Fpu.GetStackPointer(Register.ST0);
+                    var sig = Float80.Extract(FpuStack[st0x], out var exp, ref Registers.Fpu.StatusWord);
+                    FpuStack[st0x] = exp;
+                    FpuPush(sig);
+                    break;
+                }
+                case Mnemonic.Fcmovb: Op_Fcmov(Registers.CarryFlag); break;
+                case Mnemonic.Fcmove: Op_Fcmov(Registers.ZeroFlag); break;
+                case Mnemonic.Fcmovbe: Op_Fcmov(Registers.CarryFlag || Registers.ZeroFlag); break;
+                case Mnemonic.Fcmovu: Op_Fcmov(Registers.ParityFlag); break;
+                case Mnemonic.Fcmovnb: Op_Fcmov(!Registers.CarryFlag); break;
+                case Mnemonic.Fcmovne: Op_Fcmov(!Registers.ZeroFlag); break;
+                case Mnemonic.Fcmovnbe: Op_Fcmov(!Registers.CarryFlag && !Registers.ZeroFlag); break;
+                case Mnemonic.Fcmovnu: Op_Fcmov(!Registers.ParityFlag); break;
                 case Mnemonic.Fldcw:
                     Registers.Fpu.ControlWord = _memory.GetWord32(GetEffectiveAddress());
                     break;
@@ -569,17 +627,35 @@ namespace MBBSEmu.CPU
         // *** Effective Address & Operand Accessors ***
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private uint GetEffectiveAddress()
+        private uint GetEffectiveOffset()
         {
             uint addr = _ins.MemoryDisplacement;
             var baseReg = _ins.MemoryBase;
+            var is16 = baseReg is Register.BX or Register.BP or Register.SI or Register.DI;
             if (baseReg != Register.None)
-                addr += GetReg32(baseReg);
+                addr += is16 ? GetReg16(baseReg) : GetReg32(baseReg);
 
             var indexReg = _ins.MemoryIndex;
             if (indexReg != Register.None)
-                addr += GetReg32(indexReg) * (uint)_ins.MemoryIndexScale;
+            {
+                if (indexReg is Register.SI or Register.DI)
+                {
+                    is16 = true;
+                    addr += GetReg16(indexReg);
+                }
+                else
+                {
+                    addr += GetReg32(indexReg) * (uint)_ins.MemoryIndexScale;
+                }
+            }
 
+            return is16 ? (ushort)addr : addr;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private uint GetEffectiveAddress()
+        {
+            var addr = GetEffectiveOffset();
             if (_ins.MemorySegment == Register.FS)
                 addr += Flat32MemoryCore.TEB_BASE;
 
@@ -864,6 +940,23 @@ namespace MBBSEmu.CPU
 
         private void Op_Mov()
         {
+            if (_ins.Op1Kind == OpKind.Register && _ins.Op1Register.IsSegmentRegister())
+            {
+                var seg = GetReg16(_ins.Op1Register);
+                if (GetOpSize(0) == 4)
+                    WriteOp32(0, seg);
+                else
+                    WriteOp16(0, seg);
+                return;
+            }
+
+            if (_ins.Op0Kind == OpKind.Register && _ins.Op0Register.IsSegmentRegister())
+            {
+                var val = GetOpSize(1) == 4 ? (ushort)ReadOp32(1) : ReadOp16(1);
+                SetReg16(_ins.Op0Register, val);
+                return;
+            }
+
             switch (GetOpSize(0))
             {
                 case 1: WriteOp8(0, ReadOp8(1)); break;
@@ -893,7 +986,8 @@ namespace MBBSEmu.CPU
 
         private void Op_Lea()
         {
-            var ea = GetEffectiveAddress();
+            // LEA computes the effective offset without adding any segment base (e.g. FS:)
+            var ea = GetEffectiveOffset();
             if (GetOpSize(0) == 2)
                 WriteOp16(0, (ushort)ea);
             else
@@ -941,6 +1035,25 @@ namespace MBBSEmu.CPU
                     if (Registers.ZeroFlag) WriteOp32(0, ReadOp32(1));
                     else Registers.EAX = dst4;
                     break;
+            }
+        }
+
+        private void Op_Cmpxchg8b()
+        {
+            var addr = GetEffectiveAddress();
+            var memLo = _memory.GetDWord32(addr);
+            var memHi = _memory.GetDWord32(addr + 4);
+            if (memLo == Registers.EAX && memHi == Registers.EDX)
+            {
+                _memory.SetDWord32(addr, Registers.EBX);
+                _memory.SetDWord32(addr + 4, Registers.ECX);
+                Registers.ZeroFlag = true;
+            }
+            else
+            {
+                Registers.EAX = memLo;
+                Registers.EDX = memHi;
+                Registers.ZeroFlag = false;
             }
         }
 
@@ -1024,70 +1137,115 @@ namespace MBBSEmu.CPU
         private void Op_Pushad()
         {
             var origEsp = Registers.ESP;
-            PushDWord(Registers.EAX);
-            PushDWord(Registers.ECX);
-            PushDWord(Registers.EDX);
-            PushDWord(Registers.EBX);
-            PushDWord(origEsp);
-            PushDWord(Registers.EBP);
-            PushDWord(Registers.ESI);
-            PushDWord(Registers.EDI);
+            try
+            {
+                PushDWord(Registers.EAX);
+                PushDWord(Registers.ECX);
+                PushDWord(Registers.EDX);
+                PushDWord(Registers.EBX);
+                PushDWord(origEsp);
+                PushDWord(Registers.EBP);
+                PushDWord(Registers.ESI);
+                PushDWord(Registers.EDI);
+            }
+            catch
+            {
+                Registers.ESP = origEsp;
+                throw;
+            }
         }
 
         private void Op_Popad()
         {
-            Registers.EDI = PopDWord();
-            Registers.ESI = PopDWord();
-            Registers.EBP = PopDWord();
-            _ = PopDWord(); // skip ESP
-            Registers.EBX = PopDWord();
-            Registers.EDX = PopDWord();
-            Registers.ECX = PopDWord();
-            Registers.EAX = PopDWord();
+            var esp = Registers.ESP;
+            var edi = _memory.GetDWord32(esp);
+            var esi = _memory.GetDWord32(esp + 4);
+            var ebp = _memory.GetDWord32(esp + 8);
+            var ebx = _memory.GetDWord32(esp + 16);
+            var edx = _memory.GetDWord32(esp + 20);
+            var ecx = _memory.GetDWord32(esp + 24);
+            var eax = _memory.GetDWord32(esp + 28);
+            Registers.EDI = edi;
+            Registers.ESI = esi;
+            Registers.EBP = ebp;
+            Registers.EBX = ebx;
+            Registers.EDX = edx;
+            Registers.ECX = ecx;
+            Registers.EAX = eax;
+            Registers.ESP = esp + 32;
         }
 
         private void Op_Pusha()
         {
+            var origEsp = Registers.ESP;
             var origSp = Registers.SP;
-            Push(Registers.AX);
-            Push(Registers.CX);
-            Push(Registers.DX);
-            Push(Registers.BX);
-            Push(origSp);
-            Push(Registers.BP);
-            Push(Registers.SI);
-            Push(Registers.DI);
+            try
+            {
+                Push(Registers.AX);
+                Push(Registers.CX);
+                Push(Registers.DX);
+                Push(Registers.BX);
+                Push(origSp);
+                Push(Registers.BP);
+                Push(Registers.SI);
+                Push(Registers.DI);
+            }
+            catch
+            {
+                Registers.ESP = origEsp;
+                throw;
+            }
         }
 
         private void Op_Popa()
         {
-            Registers.DI = PopWord();
-            Registers.SI = PopWord();
-            Registers.BP = PopWord();
-            _ = PopWord();
-            Registers.BX = PopWord();
-            Registers.DX = PopWord();
-            Registers.CX = PopWord();
-            Registers.AX = PopWord();
+            var esp = Registers.ESP;
+            var di = _memory.GetWord32(esp);
+            var si = _memory.GetWord32(esp + 2);
+            var bp = _memory.GetWord32(esp + 4);
+            var bx = _memory.GetWord32(esp + 8);
+            var dx = _memory.GetWord32(esp + 10);
+            var cx = _memory.GetWord32(esp + 12);
+            var ax = _memory.GetWord32(esp + 14);
+            Registers.DI = di;
+            Registers.SI = si;
+            Registers.BP = bp;
+            Registers.BX = bx;
+            Registers.DX = dx;
+            Registers.CX = cx;
+            Registers.AX = ax;
+            Registers.ESP = esp + 16;
         }
 
         private void Op_Enter()
         {
             var allocSize = _ins.Immediate16;
             var nesting = _ins.Immediate8_2nd & 0x1F;
-            PushDWord(Registers.EBP);
-            var frameTemp = Registers.ESP;
-            if (nesting > 0)
+            var origEsp = Registers.ESP;
+            var origEbp = Registers.EBP;
+            try
             {
-                for (var i = 1; i < nesting; i++)
+                PushDWord(origEbp);
+                var frameTemp = Registers.ESP;
+                if (nesting > 0)
                 {
-                    Registers.EBP -= 4;
-                    PushDWord(_memory.GetDWord32(Registers.EBP));
+                    var ebp = origEbp;
+                    for (var i = 1; i < nesting; i++)
+                    {
+                        ebp -= 4;
+                        PushDWord(_memory.GetDWord32(ebp));
+                    }
+                    PushDWord(frameTemp);
                 }
-                PushDWord(frameTemp);
+                Registers.EBP = frameTemp;
+                Registers.ESP -= allocSize;
             }
-            Registers.EBP = frameTemp;
-            Registers.ESP -= allocSize;
+            catch
+            {
+                Registers.ESP = origEsp;
+                Registers.EBP = origEbp;
+                throw;
+            }
         }
 
         // *** ALU Handlers ***
@@ -1672,13 +1830,26 @@ namespace MBBSEmu.CPU
             {
                 var dst = ReadOp16(0);
                 var src = ReadOp16(1);
-                var c = count & 15;
-                if (c == 0) return;
-                Registers.CarryFlag = ((dst >> (16 - c)) & 1) != 0;
-                var res = (ushort)((dst << c) | (src >> (16 - c)));
+                ushort res;
+                if (count < 16)
+                {
+                    Registers.CarryFlag = ((dst >> (16 - count)) & 1) != 0;
+                    res = (ushort)((dst << count) | (src >> (16 - count)));
+                }
+                else if (count == 16)
+                {
+                    Registers.CarryFlag = (dst & 1) != 0;
+                    res = src;
+                }
+                else
+                {
+                    var c = count - 16;
+                    Registers.CarryFlag = ((src >> (16 - c)) & 1) != 0;
+                    res = (ushort)((src << c) | (dst >> (16 - c)));
+                }
                 WriteOp16(0, res);
                 EvalSzp16(res);
-                if (c == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
+                if (count == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
             }
             else
             {
@@ -1700,13 +1871,26 @@ namespace MBBSEmu.CPU
             {
                 var dst = ReadOp16(0);
                 var src = ReadOp16(1);
-                var c = count & 15;
-                if (c == 0) return;
-                Registers.CarryFlag = ((dst >> (c - 1)) & 1) != 0;
-                var res = (ushort)((dst >> c) | (src << (16 - c)));
+                ushort res;
+                if (count < 16)
+                {
+                    Registers.CarryFlag = ((dst >> (count - 1)) & 1) != 0;
+                    res = (ushort)((dst >> count) | (src << (16 - count)));
+                }
+                else if (count == 16)
+                {
+                    Registers.CarryFlag = ((dst >> 15) & 1) != 0;
+                    res = src;
+                }
+                else
+                {
+                    var c = count - 16;
+                    Registers.CarryFlag = ((src >> (c - 1)) & 1) != 0;
+                    res = (ushort)((src >> c) | (dst << (16 - c)));
+                }
                 WriteOp16(0, res);
                 EvalSzp16(res);
-                if (c == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
+                if (count == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
             }
             else
             {
@@ -1803,20 +1987,22 @@ namespace MBBSEmu.CPU
             var step = (uint)(Registers.DirectionFlag ? -width : width);
             var rep = _ins.HasRepPrefix || _ins.HasRepePrefix || _ins.HasRepnePrefix;
             if (rep && Registers.ECX == 0) return;
+            var srcSegBase = _ins.MemorySegment == Register.FS ? Flat32MemoryCore.TEB_BASE : 0u;
 
             // Bulk path: a forward REP MOVS is a memmove when the destination doesn't start inside the
             // source run (that overlap replicates a pattern byte-by-byte, so it takes the element loop)
             if (rep && !Registers.DirectionFlag && Registers.ECX <= int.MaxValue / width)
             {
                 var total = (uint)(Registers.ECX * (uint)width);
-                var src = Registers.ESI;
+                var srcLong = (ulong)srcSegBase + Registers.ESI;
+                var src = (uint)srcLong;
                 var dst = Registers.EDI;
-                if ((ulong)src + total <= 0x1_0000_0000UL && (ulong)dst + total <= 0x1_0000_0000UL &&
+                if (srcLong + total <= 0x1_0000_0000UL && (ulong)dst + total <= 0x1_0000_0000UL &&
                     (dst <= src || dst - src >= total) &&
                     _memory.IsRangeAccessible(src, total) && _memory.IsRangeAccessible(dst, total))
                 {
                     _memory.CopyBytes32(dst, src, (int)total);
-                    Registers.ESI = src + total;
+                    Registers.ESI += total;
                     Registers.EDI = dst + total;
                     Registers.ECX = 0;
                     return;
@@ -1825,9 +2011,10 @@ namespace MBBSEmu.CPU
 
             do
             {
-                if (width == 1) _memory.SetByte32(Registers.EDI, _memory.GetByte32(Registers.ESI));
-                else if (width == 2) _memory.SetWord32(Registers.EDI, _memory.GetWord32(Registers.ESI));
-                else _memory.SetDWord32(Registers.EDI, _memory.GetDWord32(Registers.ESI));
+                var srcAddr = srcSegBase + Registers.ESI;
+                if (width == 1) _memory.SetByte32(Registers.EDI, _memory.GetByte32(srcAddr));
+                else if (width == 2) _memory.SetWord32(Registers.EDI, _memory.GetWord32(srcAddr));
+                else _memory.SetDWord32(Registers.EDI, _memory.GetDWord32(srcAddr));
                 Registers.ESI += step;
                 Registers.EDI += step;
                 if (rep) Registers.ECX--;
@@ -1869,12 +2056,14 @@ namespace MBBSEmu.CPU
             var step = (uint)(Registers.DirectionFlag ? -width : width);
             var rep = _ins.HasRepPrefix || _ins.HasRepePrefix || _ins.HasRepnePrefix;
             if (rep && Registers.ECX == 0) return;
+            var srcSegBase = _ins.MemorySegment == Register.FS ? Flat32MemoryCore.TEB_BASE : 0u;
 
             do
             {
-                if (width == 1) Registers.AL = _memory.GetByte32(Registers.ESI);
-                else if (width == 2) Registers.AX = _memory.GetWord32(Registers.ESI);
-                else Registers.EAX = _memory.GetDWord32(Registers.ESI);
+                var srcAddr = srcSegBase + Registers.ESI;
+                if (width == 1) Registers.AL = _memory.GetByte32(srcAddr);
+                else if (width == 2) Registers.AX = _memory.GetWord32(srcAddr);
+                else Registers.EAX = _memory.GetDWord32(srcAddr);
                 Registers.ESI += step;
                 if (rep) Registers.ECX--;
             } while (rep && Registers.ECX != 0);
@@ -1909,12 +2098,14 @@ namespace MBBSEmu.CPU
             var repE = _ins.HasRepePrefix || _ins.HasRepPrefix;
             var repNe = _ins.HasRepnePrefix;
             if ((repE || repNe) && Registers.ECX == 0) return;
+            var srcSegBase = _ins.MemorySegment == Register.FS ? Flat32MemoryCore.TEB_BASE : 0u;
 
             do
             {
-                if (width == 1) ExecAlu8(7, _memory.GetByte32(Registers.ESI), _memory.GetByte32(Registers.EDI));
-                else if (width == 2) ExecAlu16(7, _memory.GetWord32(Registers.ESI), _memory.GetWord32(Registers.EDI));
-                else ExecAlu32(7, _memory.GetDWord32(Registers.ESI), _memory.GetDWord32(Registers.EDI));
+                var srcAddr = srcSegBase + Registers.ESI;
+                if (width == 1) ExecAlu8(7, _memory.GetByte32(srcAddr), _memory.GetByte32(Registers.EDI));
+                else if (width == 2) ExecAlu16(7, _memory.GetWord32(srcAddr), _memory.GetWord32(Registers.EDI));
+                else ExecAlu32(7, _memory.GetDWord32(srcAddr), _memory.GetDWord32(Registers.EDI));
                 Registers.ESI += step;
                 Registers.EDI += step;
                 if (repE || repNe)
@@ -1943,7 +2134,7 @@ namespace MBBSEmu.CPU
                     Registers.EAX = 0x00000F27u; // Pentium 4 family/model
                     Registers.EBX = 0;
                     Registers.ECX = 0;           // No SSE4.2 / OSXSAVE / AVX
-                    Registers.EDX = 0x07808001u; // FPU + CMOV + MMX + FXSR + SSE + SSE2
+                    Registers.EDX = 0x07008101u; // FPU + CX8 + CMOV + FXSR + SSE + SSE2 (no MMX)
                     break;
                 default:
                     Registers.EAX = 0;
@@ -1957,7 +2148,12 @@ namespace MBBSEmu.CPU
         // *** SSE / SSE2 Handlers ***
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static int XmmIndex(Register reg) => (int)(reg - Register.XMM0);
+        private static int XmmIndex(Register reg)
+        {
+            if (reg < Register.XMM0 || reg > Register.XMM7)
+                throw new NotImplementedException($"Unsupported SIMD register {reg} in 32-bit x86 instruction");
+            return (int)(reg - Register.XMM0);
+        }
 
         private (ulong lo, ulong hi) ReadXmm128(int opIndex)
         {
@@ -2284,16 +2480,17 @@ namespace MBBSEmu.CPU
             FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)] = v;
         }
 
-        private Float80 ReadFpuOperand(int opIndex)
+        private Float80 ReadFpuOperand(int opIndex, out bool memoryOperandDenormal)
         {
+            memoryOperandDenormal = false;
             if (_ins.GetOpKind(opIndex) == OpKind.Register)
                 return FpuStack[Registers.Fpu.GetStackPointer(_ins.GetOpRegister(opIndex))];
 
             var addr = GetEffectiveAddress();
             return _ins.MemorySize switch
             {
-                MemorySize.Float32 => Float80.FromSingle(_memory.GetDWord32(addr), out _),
-                MemorySize.Float64 => Float80.FromDouble(_memory.GetQWord32(addr), out _),
+                MemorySize.Float32 => Float80.FromSingle(_memory.GetDWord32(addr), out memoryOperandDenormal),
+                MemorySize.Float64 => Float80.FromDouble(_memory.GetQWord32(addr), out memoryOperandDenormal),
                 MemorySize.Float80 => Float80.FromBytes(_memory.GetBytes32(addr, 10)),
                 _ => throw new NotSupportedException($"Unsupported FPU memory size: {_ins.MemorySize}")
             };
@@ -2301,7 +2498,22 @@ namespace MBBSEmu.CPU
 
         private void Op_Fld()
         {
-            var val = ReadFpuOperand(0);
+            Float80 val;
+            if (_ins.Op0Kind == OpKind.Memory && _ins.MemorySize == MemorySize.Float32)
+            {
+                var bits = _memory.GetDWord32(GetEffectiveAddress());
+                val = Float80.FromSingle(bits, ref Registers.Fpu.StatusWord);
+            }
+            else if (_ins.Op0Kind == OpKind.Memory && _ins.MemorySize == MemorySize.Float64)
+            {
+                var bits = _memory.GetQWord32(GetEffectiveAddress());
+                val = Float80.FromDouble(bits, ref Registers.Fpu.StatusWord);
+            }
+            else
+            {
+                val = ReadFpuOperand(0, out _);
+            }
+
             FpuPush(val);
         }
 
@@ -2369,11 +2581,12 @@ namespace MBBSEmu.CPU
         {
             int dstIdx;
             Float80 a, b;
+            bool memDenormal = false;
             if (_ins.OpCount == 1)
             {
                 dstIdx = Registers.Fpu.GetStackPointer(Register.ST0);
                 a = FpuStack[dstIdx];
-                b = ReadFpuOperand(0);
+                b = ReadFpuOperand(0, out memDenormal);
             }
             else if (_ins.OpCount == 2)
             {
@@ -2388,8 +2601,48 @@ namespace MBBSEmu.CPU
                 b = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
             }
 
-            FpuArith(kind, dstIdx, a, b);
+            FpuArith(kind, dstIdx, a, b, memDenormal);
             if (pop) Registers.Fpu.PopStackTop();
+        }
+
+        private void Op_Fcmov(bool cond)
+        {
+            if (!cond) return;
+            var dst = Registers.Fpu.GetStackPointer(Register.ST0);
+            var src = Registers.Fpu.GetStackPointer(_ins.Op1Register);
+            FpuStack[dst] = FpuStack[src];
+        }
+
+        private void Op_Fxam()
+        {
+            var v = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
+            ushort cc = v.IsNegative ? (ushort)EnumFpuStatusFlags.Code1 : (ushort)0;
+            if (v.IsUnsupported)
+            {
+                // C3=0, C2=0, C0=0
+            }
+            else if (v.IsNaN)
+            {
+                cc |= (ushort)EnumFpuStatusFlags.Code0;
+            }
+            else if (v.IsInfinity)
+            {
+                cc |= (ushort)EnumFpuStatusFlags.Code2 | (ushort)EnumFpuStatusFlags.Code0;
+            }
+            else if (v.IsZero)
+            {
+                cc |= (ushort)EnumFpuStatusFlags.Code3;
+            }
+            else if (v.IsDenormal)
+            {
+                cc |= (ushort)EnumFpuStatusFlags.Code3 | (ushort)EnumFpuStatusFlags.Code2;
+            }
+            else
+            {
+                cc |= (ushort)EnumFpuStatusFlags.Code2;
+            }
+
+            Registers.Fpu.StatusWord = (ushort)((Registers.Fpu.StatusWord & ~0x4700) | cc);
         }
 
         /// <summary>
@@ -2417,58 +2670,90 @@ namespace MBBSEmu.CPU
         /// <summary>
         ///     FpuStack[dstIdx] = a op b, where kind is 0=add, 1=sub (a-b), 2=subr (b-a), 3=mul, 4=div (a/b), 5=divr (b/a)
         /// </summary>
-        private void FpuArith(int kind, int dstIdx, Float80 a, Float80 b)
+        private void FpuArith(int kind, int dstIdx, Float80 a, Float80 b, bool memoryOperandDenormal = false)
         {
             FpuStack[dstIdx] = kind switch
             {
-                0 => Float80.Add(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
-                1 => Float80.Subtract(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
-                2 => Float80.Subtract(b, a, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
-                3 => Float80.Multiply(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
-                4 => Float80.Divide(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
-                5 => Float80.Divide(b, a, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
+                0 => Float80.Add(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
+                1 => Float80.Subtract(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
+                2 => Float80.Subtract(b, a, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
+                3 => Float80.Multiply(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
+                4 => Float80.Divide(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
+                5 => Float80.Divide(b, a, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord, memoryOperandDenormal),
                 _ => throw new ArgumentOutOfRangeException(nameof(kind))
             };
         }
 
         /// <summary>
-        ///     Compares ST0 (a) with b, setting C0/C2/C3 (and ZF/PF/CF for FCOMI/FUCOMI), then pops popCount times
+        ///     Compares ST0 (a) with b, setting C0/C2/C3 (or ZF/PF/CF for FCOMI/FUCOMI, leaving C0/C2/C3 untouched), then pops popCount times
         /// </summary>
-        private void FpuCompare(Float80 a, Float80 b, int popCount, bool setEflags)
+        private void FpuCompare(Float80 a, Float80 b, int popCount, bool setEflags, bool unordered = false, bool memoryOperandDenormal = false)
         {
-            Float80.Compare(a, b, ref Registers.Fpu.StatusWord);
             if (setEflags)
             {
-                Registers.ZeroFlag = (Registers.Fpu.StatusWord & (ushort)EnumFpuStatusFlags.Code3) != 0;
-                Registers.ParityFlag = (Registers.Fpu.StatusWord & (ushort)EnumFpuStatusFlags.Code2) != 0;
-                Registers.CarryFlag = (Registers.Fpu.StatusWord & (ushort)EnumFpuStatusFlags.Code0) != 0;
+                ushort sw = 0;
+                Float80.Compare(a, b, ref sw, memoryOperandDenormal, unordered);
+                Registers.ZeroFlag = (sw & (ushort)EnumFpuStatusFlags.Code3) != 0;
+                Registers.ParityFlag = (sw & (ushort)EnumFpuStatusFlags.Code2) != 0;
+                Registers.CarryFlag = (sw & (ushort)EnumFpuStatusFlags.Code0) != 0;
                 Registers.OverflowFlag = Registers.SignFlag = Registers.AuxiliaryCarryFlag = false;
+                Registers.Fpu.StatusWord = (ushort)((Registers.Fpu.StatusWord & ~(ushort)EnumFpuStatusFlags.Code1) | (sw & 0x003F));
+            }
+            else
+            {
+                Float80.Compare(a, b, ref Registers.Fpu.StatusWord, memoryOperandDenormal, unordered);
             }
             for (var i = 0; i < popCount; i++)
                 Registers.Fpu.PopStackTop();
         }
 
-        private void FpuStoreSingle(uint addr, Float80 v) =>
-            _memory.SetDWord32(addr, v.ToSingle(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+        private void FpuStoreSingle(uint addr, Float80 v)
+        {
+            var sw = Registers.Fpu.StatusWord;
+            var bits = v.ToSingle(Registers.Fpu.ControlWord, ref sw);
+            _memory.SetDWord32(addr, bits);
+            Registers.Fpu.StatusWord = sw;
+        }
 
-        private void FpuStoreDouble(uint addr, Float80 v) =>
-            _memory.SetQWord32(addr, v.ToDouble(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+        private void FpuStoreDouble(uint addr, Float80 v)
+        {
+            var sw = Registers.Fpu.StatusWord;
+            var bits = v.ToDouble(Registers.Fpu.ControlWord, ref sw);
+            _memory.SetQWord32(addr, bits);
+            Registers.Fpu.StatusWord = sw;
+        }
 
-        private void FpuStoreInt16(uint addr, Float80 v) =>
-            _memory.SetWord32(addr, (ushort)v.ToInt16(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+        private void FpuStoreInt16(uint addr, Float80 v)
+        {
+            var sw = Registers.Fpu.StatusWord;
+            var val = (ushort)v.ToInt16(Registers.Fpu.ControlWord, ref sw);
+            _memory.SetWord32(addr, val);
+            Registers.Fpu.StatusWord = sw;
+        }
 
-        private void FpuStoreInt32(uint addr, Float80 v) =>
-            _memory.SetDWord32(addr, (uint)v.ToInt32(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+        private void FpuStoreInt32(uint addr, Float80 v)
+        {
+            var sw = Registers.Fpu.StatusWord;
+            var val = (uint)v.ToInt32(Registers.Fpu.ControlWord, ref sw);
+            _memory.SetDWord32(addr, val);
+            Registers.Fpu.StatusWord = sw;
+        }
 
-        private void FpuStoreInt64(uint addr, Float80 v) =>
-            _memory.SetQWord32(addr, (ulong)v.ToInt64(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+        private void FpuStoreInt64(uint addr, Float80 v)
+        {
+            var sw = Registers.Fpu.StatusWord;
+            var val = (ulong)v.ToInt64(Registers.Fpu.ControlWord, ref sw);
+            _memory.SetQWord32(addr, val);
+            Registers.Fpu.StatusWord = sw;
+        }
 
-        private void Op_Fcom(int popCount, bool setEflags)
+        private void Op_Fcom(int popCount, bool setEflags, bool unordered)
         {
             var a = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
-            var b = _ins.OpCount > 0 ? ReadFpuOperand(_ins.OpCount == 2 ? 1 : 0)
+            bool memDenormal = false;
+            var b = _ins.OpCount > 0 ? ReadFpuOperand(_ins.OpCount == 2 ? 1 : 0, out memDenormal)
                                      : FpuStack[Registers.Fpu.GetStackPointer(Register.ST1)];
-            FpuCompare(a, b, popCount, setEflags);
+            FpuCompare(a, b, popCount, setEflags, unordered, memDenormal);
         }
     }
 }

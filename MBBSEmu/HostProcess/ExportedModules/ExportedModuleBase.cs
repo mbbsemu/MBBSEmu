@@ -203,7 +203,29 @@ namespace MBBSEmu.HostProcess.ExportedModules
         ///     Gets the boolean parameter by ordinal passed into the routine
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private protected bool GetParameterBool(int parameterOrdinal) => GetParameter(parameterOrdinal) != 0;
+        private protected bool GetParameterBool(int parameterOrdinal) =>
+            Module.Is32Bit ? GetParameterULong(parameterOrdinal) != 0 : GetParameter(parameterOrdinal) != 0;
+
+        /// <summary>
+        ///     Writes a C `int` host variable (4 bytes in 32-bit mode, 2 bytes in 16-bit mode).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private protected void SetInt(string variableName, int value)
+        {
+            if (Module.Is32Bit)
+                Module.Memory.SetDWord(variableName, (uint)value);
+            else
+                Module.Memory.SetWord(variableName, (ushort)value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private protected void SetInt(FarPtr pointer, int value)
+        {
+            if (Module.Is32Bit)
+                Module.Memory.SetDWord(pointer, (uint)value);
+            else
+                Module.Memory.SetWord(pointer, (ushort)value);
+        }
 
         /// <summary>
         ///     Gets the parameter pointer by ordinal passed into the routine
@@ -322,7 +344,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 return PrintfFormatter.Format(stringToParse,
                     new PrintfArgumentReader(Module.Memory, firstArgument32, Registers.DS, is32Bit: true),
                     Module.Memory,
-                    segment => Module.FlatMemory?.HasPage(segment) ?? true,
+                    segment => Module.FlatMemory?.IsPageAccessible(segment) ?? true,
                     pointer => _logger.Error($"({Module.ModuleIdentifier}) Invalid Pointer: {pointer}"), suppressNullCharacters);
             }
 

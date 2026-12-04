@@ -3,6 +3,7 @@ using MBBSEmu.Disassembler;
 using MBBSEmu.Logging;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Decoder = Iced.Intel.Decoder;
@@ -26,6 +27,8 @@ namespace MBBSEmu.Memory
     public unsafe class Flat32MemoryCore : AbstractMemoryCore, IMemoryCore
     {
         public const uint TEB_BASE = 0x00010000;
+        public const uint PROCESS_ID = 0x00001000;
+        public const uint THREAD_ID = 0x00001004;
         public const uint STACK_LIMIT = 0x00100000;
         public const uint STACK_TOP = 0x002FFFF0;
         public const uint STACK_END = 0x00300000;
@@ -125,8 +128,8 @@ namespace MBBSEmu.Memory
             SetDWord32(TEB_BASE + 0x04, STACK_TOP);  // NT_TIB.StackBase
             SetDWord32(TEB_BASE + 0x08, STACK_LIMIT); // NT_TIB.StackLimit
             SetDWord32(TEB_BASE + 0x18, TEB_BASE);   // NT_TIB.Self
-            SetDWord32(TEB_BASE + 0x20, 0x00001000); // ClientId.UniqueProcess
-            SetDWord32(TEB_BASE + 0x24, 0x00001001); // ClientId.UniqueThread
+            SetDWord32(TEB_BASE + 0x20, PROCESS_ID); // ClientId.UniqueProcess
+            SetDWord32(TEB_BASE + 0x24, THREAD_ID);  // ClientId.UniqueThread
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -145,6 +148,10 @@ namespace MBBSEmu.Memory
             if (size == 0)
                 return;
 
+            if ((ulong)address + size > 0x1_0000_0000UL)
+                throw new ArgumentOutOfRangeException(nameof(size),
+                    $"32-bit range [0x{address:X8}, +0x{size:X8}) wraps past 4GB");
+
             var startPage = address >> 16;
             var endPage = (uint)(((ulong)address + size - 1) >> 16);
             for (var p = startPage; p <= endPage; p++)
@@ -153,6 +160,10 @@ namespace MBBSEmu.Memory
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool HasPage(ushort pageIndex) => _pages[pageIndex] != null;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsPageAccessible(ushort pageIndex) =>
+            _pages[pageIndex] != null || (pageIndex >= (STACK_LIMIT >> 16) && pageIndex < (STACK_END >> 16));
 
         /// <summary>
         ///     True when every byte of [address, address + length) can be accessed without faulting (mapped, or in the
@@ -226,11 +237,18 @@ namespace MBBSEmu.Memory
         /// </summary>
         public uint MapPEImage(PEFile peFile)
         {
-            var loadBase = peFile.ImageBase;
-            var alignedSize = (peFile.SizeOfImage + 0xFFFFu) & ~0xFFFFu;
+            if (peFile.SizeOfImage == 0)
+                throw new InvalidDataException($"PE32 image {peFile.FileName} has SizeOfImage == 0");
 
-            // Check if preferred base collides with already-mapped pages
-            var collision = loadBase == 0;
+            var alignedSize = ((ulong)peFile.SizeOfImage + PAGE_MASK) & ~(ulong)PAGE_MASK;
+            if (peFile.SizeOfImage > int.MaxValue || alignedSize > THUNK_BASE - STACK_END)
+                throw new OutOfMemoryException(
+                    $"PE32 image {peFile.FileName} SizeOfImage 0x{peFile.SizeOfImage:X8} exceeds mappable 32-bit range");
+
+            var loadBase = peFile.ImageBase;
+
+            // Check if preferred base is aligned, fits below THUNK_BASE, and doesn't collide with mapped/reserved pages
+            var collision = loadBase == 0 || (loadBase & PAGE_MASK) != 0 || (ulong)loadBase + alignedSize > THUNK_BASE;
             if (!collision)
             {
                 var startPage = loadBase >> 16;
@@ -247,9 +265,9 @@ namespace MBBSEmu.Memory
 
             if (collision)
             {
+                var candidate = _nextImageAddress;
                 while (true)
                 {
-                    var candidate = _nextImageAddress;
                     if ((ulong)candidate + alignedSize > THUNK_BASE)
                         throw new OutOfMemoryException(
                             $"No free range of 0x{alignedSize:X} bytes below 0x{THUNK_BASE:X8} to map PE32 image {peFile.FileName}");
@@ -271,11 +289,33 @@ namespace MBBSEmu.Memory
                         break;
                     }
 
-                    _nextImageAddress += 0x10000;
+                    candidate += PAGE_SIZE;
                 }
             }
 
-            _nextImageAddress = Math.Max(_nextImageAddress, loadBase + alignedSize);
+            // Validate section and relocation bounds before mutating memory or image tracking state
+            foreach (var sec in peFile.Sections)
+            {
+                var maxRaw = sec.VirtualSize != 0 ? Math.Min((uint)sec.RawData.Length, sec.VirtualSize) : (uint)sec.RawData.Length;
+                if (maxRaw > 0 && (ulong)sec.VirtualAddress + maxRaw > peFile.SizeOfImage)
+                    throw new InvalidDataException(
+                        $"PE32 section {sec.Name} (RVA 0x{sec.VirtualAddress:X8}, size 0x{maxRaw:X8}) in {peFile.FileName} exceeds SizeOfImage 0x{peFile.SizeOfImage:X8}");
+            }
+
+            var delta = loadBase - peFile.ImageBase;
+            if (delta != 0)
+            {
+                foreach (var reloc in peFile.BaseRelocations)
+                {
+                    if (reloc.Type == PEFile.IMAGE_REL_BASED_HIGHLOW && (ulong)reloc.Rva + 4 > peFile.SizeOfImage)
+                        throw new InvalidDataException(
+                            $"PE32 relocation RVA 0x{reloc.Rva:X8} in {peFile.FileName} exceeds SizeOfImage 0x{peFile.SizeOfImage:X8}");
+                }
+            }
+
+            if (collision || (loadBase <= _nextImageAddress && (ulong)loadBase + alignedSize > _nextImageAddress))
+                _nextImageAddress = (uint)(loadBase + alignedSize);
+
             peFile.LoadedImageBase = loadBase;
             for (var p = loadBase >> 16; p <= (uint)(((ulong)loadBase + alignedSize - 1) >> 16); p++)
                 _imagePages[p] = true;
@@ -285,7 +325,7 @@ namespace MBBSEmu.Memory
             FillBytes32(loadBase, (int)peFile.SizeOfImage, 0);
 
             // Copy PE headers (MSVC CRT validates MZ/PE headers at ImageBase during DllMain)
-            var headerBytes = (int)Math.Min(peFile.SizeOfHeaders, (uint)peFile.FileContent.Length);
+            var headerBytes = (int)Math.Min(Math.Min(peFile.SizeOfHeaders, peFile.SizeOfImage), (uint)peFile.FileContent.Length);
             if (headerBytes > 0)
                 SetBytes32(loadBase, peFile.FileContent.AsSpan(0, headerBytes));
 
@@ -293,13 +333,12 @@ namespace MBBSEmu.Memory
             // data is file-alignment padding that could overwrite the start of the next section
             foreach (var sec in peFile.Sections)
             {
-                var length = sec.VirtualSize != 0 ? Math.Min(sec.RawData.Length, (int)sec.VirtualSize) : sec.RawData.Length;
+                var length = sec.VirtualSize != 0 ? Math.Min((uint)sec.RawData.Length, sec.VirtualSize) : (uint)sec.RawData.Length;
                 if (length > 0)
-                    SetBytes32(loadBase + sec.VirtualAddress, sec.RawData.AsSpan(0, length));
+                    SetBytes32(loadBase + sec.VirtualAddress, sec.RawData.AsSpan(0, (int)length));
             }
 
             // Apply base relocations if loaded at a different address than preferred ImageBase
-            var delta = loadBase - peFile.ImageBase;
             if (delta != 0)
             {
                 foreach (var reloc in peFile.BaseRelocations)
@@ -528,17 +567,24 @@ namespace MBBSEmu.Memory
         /// </summary>
         public void FillPattern32(uint address, int count, int width, uint value)
         {
+            if (width != 1 && width != 2 && width != 4)
+                throw new ArgumentOutOfRangeException(nameof(width), $"Element width must be 1, 2, or 4 (got {width})");
             if (count <= 0)
                 return;
+
+            var totalLong = (long)count * width;
+            if (totalLong > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(count),
+                    $"FillPattern32 byte count {totalLong} exceeds Int32.MaxValue");
+            var total = (int)totalLong;
 
             if (width == 1 || (width == 2 && (byte)value == (byte)(value >> 8)) ||
                 (width == 4 && value == (byte)value * 0x01010101u))
             {
-                FillBytes32(address, count * width, (byte)value);
+                FillBytes32(address, total, (byte)value);
                 return;
             }
 
-            var total = count * width;
             InvalidateCode(address, total);
             var written = 0;
             while (written < total)
@@ -617,8 +663,8 @@ namespace MBBSEmu.Memory
             _decoder.IP = eip;
             _decoder.Decode(out var instruction);
 
-            // Don't cache a decode that ran off mapped memory; it'll be retried (and fault) next time
-            if (instruction.Length == 0 || _pages[eip >> 16] == null)
+            // Don't cache an invalid decode or one that ran off mapped memory; it'll be retried next time
+            if (instruction.Length == 0 || instruction.IsInvalid || _decoder.LastError != DecoderError.None || _pages[eip >> 16] == null)
                 return instruction;
 
             var lastByte = eip + (uint)instruction.Length - 1;
@@ -737,7 +783,7 @@ namespace MBBSEmu.Memory
             GetInstruction32(ToFlat(segment, instructionPointer));
 
         public Instruction Recompile(ushort segment, ushort instructionPointer) =>
-            GetInstruction32(ToFlat(segment, instructionPointer));
+            DecodeAndCache(ToFlat(segment, instructionPointer));
 
         /// <summary>
         ///     Rounds an allocation up to its size class: 8-byte aligned, four classes per power of two (at most 25% waste)
@@ -747,6 +793,8 @@ namespace MBBSEmu.Memory
         {
             if (size <= 16)
                 return 16;
+            if (size > 0xFFFF0000u)
+                throw new ArgumentOutOfRangeException(nameof(size), $"Allocation size 0x{size:X8} overflows 64KB page alignment");
             if (size > 0xFF00)
                 return (uint)(((ulong)size + PAGE_MASK) & ~(ulong)PAGE_MASK);
 
@@ -786,6 +834,12 @@ namespace MBBSEmu.Memory
             if (size == 0)
                 size = 4;
 
+            if (size > HEAP_END - HEAP_BASE)
+            {
+                _logger?.Warn($"Failed to allocate {size} bytes in 32-bit flat heap");
+                return FarPtr.Empty;
+            }
+
             var classSize = SizeClass(size);
 
             // Reuse a freed block of the same class, zeroed like fresh heap memory
@@ -798,25 +852,26 @@ namespace MBBSEmu.Memory
                 return FarPtr.FromUInt32(reused);
             }
 
+            var candidate = _nextHeapAddress;
             uint addr;
             while (true)
             {
                 // Keep allocations <= 0xFF00 within a single 64KB page so FarPtr offset math never wraps
                 if (classSize <= 0xFF00)
                 {
-                    var pageOff = _nextHeapAddress & PAGE_MASK;
+                    var pageOff = candidate & PAGE_MASK;
                     if (pageOff + classSize > PAGE_SIZE)
-                        _nextHeapAddress = (_nextHeapAddress & ~0xFFFFu) + PAGE_SIZE + 8;
+                        candidate = (candidate & ~0xFFFFu) + PAGE_SIZE + 8;
                 }
 
-                if ((ulong)_nextHeapAddress + classSize > HEAP_END)
+                if ((ulong)candidate + classSize > HEAP_END)
                 {
                     _logger?.Warn($"Failed to allocate {size} bytes in 32-bit flat heap");
                     return FarPtr.Empty;
                 }
 
                 // Skip over any PE image mapped inside the heap range
-                addr = _nextHeapAddress;
+                addr = candidate;
                 var lastPage = (addr + classSize - 1) >> 16;
                 var imagePage = -1;
                 for (var p = addr >> 16; p <= lastPage; p++)
@@ -834,10 +889,16 @@ namespace MBBSEmu.Memory
                 var next = (uint)imagePage + 1;
                 while (next < 0x10000 && _imagePages[next])
                     next++;
-                _nextHeapAddress = (next << 16) + 8;
+                if (next >= (HEAP_END >> 16))
+                {
+                    _logger?.Warn($"Failed to allocate {size} bytes in 32-bit flat heap");
+                    return FarPtr.Empty;
+                }
+
+                candidate = (next << 16) + 8;
             }
 
-            _nextHeapAddress += classSize;
+            _nextHeapAddress = addr + classSize;
             EnsureRange(addr, classSize);
             _blockClassSizes[addr] = classSize;
             _allocatedSizes[addr] = (int)size;

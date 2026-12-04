@@ -156,5 +156,98 @@ namespace MBBSEmu.Tests.Memory
 
             pe.Exports.Should().Contain(e => e.Name == "_init__mbbsemu");
         }
-}
+
+        [Theory]
+        [InlineData(0xFFFF0001u)]
+        [InlineData(0xFFFFFFFFu)]
+        [InlineData(0x60000000u)]
+        public void Malloc_OversizedRequest_ReturnsNullWithoutCorruptingHeap(uint size)
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            var first = memory.Malloc(64);
+            memory.SetDWord32(first.ToUInt32(), 0x11223344);
+
+            memory.Malloc(size).IsNull().Should().BeTrue();
+
+            var next = memory.Malloc(64);
+            next.IsNull().Should().BeFalse();
+            next.ToUInt32().Should().NotBe(first.ToUInt32());
+            memory.GetDWord32(first.ToUInt32()).Should().Be(0x11223344u);
+        }
+
+        [Fact]
+        public void Malloc_FailedLargeAllocation_DoesNotAdvanceBumpPointer()
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            var a = memory.Malloc(64);
+            // Fails because it exceeds HEAP_END - HEAP_BASE (0x50000000) or remaining heap
+            memory.Malloc(0x4FFFFF00u).IsNull().Should().BeTrue();
+
+            // Heap bump pointer must still be right after `a`
+            var b = memory.Malloc(64);
+            b.ToUInt32().Should().Be(a.ToUInt32() + Flat32MemoryCore.SizeClass(64));
+        }
+
+        [Fact]
+        public void PEFile_IsPE32_OverflowingPeOffset_ReturnsFalse()
+        {
+            var buf = new byte[0x80];
+            buf[0] = (byte)'M';
+            buf[1] = (byte)'Z';
+            BitConverter.GetBytes(0x7FFFFFF0).CopyTo(buf, 0x3C);
+
+            PEFile.IsPE32(buf).Should().BeFalse();
+        }
+
+        [Fact]
+        public void PEFile_MalformedRelocBlockSize_TerminatesSafely()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var good = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var relocOff = good.RvaToFileOffset(good.DataDirectories[5].VirtualAddress);
+            relocOff.Should().BeGreaterOrEqualTo(0);
+
+            // Block size >= 0x80000000 previously cast negative and caused an infinite loop
+            BitConverter.GetBytes(0xFFFFFFF0u).CopyTo(bytes, relocOff + 4);
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            pe.BaseRelocations.Should().BeEmpty();
+        }
+
+        [Fact]
+        public void MapPEImage_HighPreferredBase_DoesNotExhaustNextImageAddress()
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            // Map one DLL at a very high valid preferred base just below THUNK_BASE
+            var highPe = new PEFile(_logger, "HIGH.DLL", PatchedImage(0xFD000000u));
+            memory.MapPEImage(highPe).Should().Be(0xFD000000u);
+
+            // Two DLLs sharing preferred base 0x10000000: second must relocate right after 0x10000000, not fail OOM
+            var pe1 = new PEFile(_logger, "A.DLL", PatchedImage(0x10000000u));
+            var pe2 = new PEFile(_logger, "B.DLL", PatchedImage(0x10000000u));
+            memory.MapPEImage(pe1).Should().Be(0x10000000u);
+            var base2 = memory.MapPEImage(pe2);
+            base2.Should().BeGreaterThan(0x10000000u);
+            base2.Should().BeLessThan(0x20000000u);
+        }
+
+        [Fact]
+        public void PEFile_ParseExports_DetectsForwarders()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var good = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var exportDir = good.DataDirectories[0];
+            var exportDirOff = good.RvaToFileOffset(exportDir.VirtualAddress);
+            var funcTableRva = BitConverter.ToUInt32(bytes, exportDirOff + 28);
+            var funcTableOff = good.RvaToFileOffset(funcTableRva);
+
+            // Point export #0's function RVA inside the export directory (a forwarder string)
+            var forwarderRva = exportDir.VirtualAddress + 40;
+            BitConverter.GetBytes(forwarderRva).CopyTo(bytes, funcTableOff);
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+
+            var first = pe.Exports[0];
+            first.Rva.Should().Be(0u);
+            first.Forwarder.Should().NotBeNull();
+        }
+    }
 }

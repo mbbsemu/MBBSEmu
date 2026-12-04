@@ -896,18 +896,20 @@ namespace MBBSEmu.CPU
         }
 
         /// <summary>
-        ///     Compares a with b (FCOM, FTST with b = +0): C3 C2 C0 = 000 when a is greater, 001 when a is less, 100
-        ///     when they are equal and 111 when unordered (a NaN or an unsupported operand, IE); C1 is cleared. -0
-        ///     equals +0.
+        ///     Compares a with b (FCOM/FUCOM, FTST with b = +0): C3 C2 C0 = 000 when a is greater, 001 when a is less, 100
+        ///     when they are equal and 111 when unordered (a NaN or an unsupported operand); C1 is cleared. -0 equals +0.
+        ///     Ordered comparisons raise IE on any NaN; unordered comparisons (FUCOM/FUCOMI) raise IE only on SNaN or unsupported.
         /// </summary>
-        public static void Compare(Float80 a, Float80 b, ref ushort statusWord, bool memoryOperandDenormal = false)
+        public static void Compare(Float80 a, Float80 b, ref ushort statusWord, bool memoryOperandDenormal = false,
+            bool unordered = false)
         {
             var ka = a.GetKind();
             var kb = b.GetKind();
             int flags;
             if (ka >= Kind.QuietNaN || kb >= Kind.QuietNaN)
             {
-                flags = IE | C3 | C2 | C0;
+                var raiseIe = !unordered || ka >= Kind.SignalingNaN || kb >= Kind.SignalingNaN;
+                flags = (raiseIe ? IE : 0) | C3 | C2 | C0;
             }
             else
             {

@@ -82,5 +82,24 @@ namespace MBBSEmu.Tests.ExportedModules
             for (var i = width; i < 16; i++)
                 bytes[i].Should().Be(0xAA, $"byte {i} is past the {width}-byte target");
         }
+
+        [Fact]
+        public void PrecisionString_Crosses64KBPageBoundary()
+        {
+            _memory.EnsureRange(0x20000000, 0x20000);
+            const uint addr = 0x2000FFFCu; // 4 bytes before 0x20010000
+            _memory.SetBytes32(addr, Encoding.ASCII.GetBytes("ABCDEFGH\0"));
+
+            Format("%.6s", addr).Should().Be("ABCDEF");
+        }
+
+        [Fact]
+        public void C99Modifiers_Z_T_J_And_UppercaseF()
+        {
+            Format("%zu %td %jd", 42u, 0xFFFFFFFEu, 0x00000001u, 0x00000001u).Should().Be("42 -2 4294967297");
+
+            var bits = System.BitConverter.DoubleToUInt64Bits(1.5);
+            Format("%.2F", (uint)bits, (uint)(bits >> 32)).Should().Be("1.50");
+        }
     }
 }

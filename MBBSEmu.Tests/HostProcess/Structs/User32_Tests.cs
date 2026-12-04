@@ -26,5 +26,25 @@ namespace MBBSEmu.Tests.Structs
             for (var i = 0x55; i < User32.Size; i++)
                 user32.Data[i].Should().Be(0xAB);
         }
+
+        [Fact]
+        public void CopyFrom_PreservesTspxtHighByte_And_SessionBaudChanges()
+        {
+            var user32 = new User32 { Tspxt = 0x1234, Baud = 115200 };
+            var user = new User { Baud = 9600 };
+            var ext = new ExtUser();
+            System.BitConverter.GetBytes(115200).CopyTo(ext.Data, 5); // baud
+            ext.Data[9] = 0x34; // tspxt
+
+            user32.CopyFrom(user, ext);
+
+            user32.Tspxt.Should().Be(0x1234, "high byte of Tspxt must be preserved when low byte is unchanged");
+            user32.Baud.Should().Be(9600u, "stale ext.baud must not overwrite a newer session change to u.Baud");
+
+            // When u.Baud matches clamped ext.baud (65535 for 115200), ext.baud promotes cleanly
+            user.Baud = ushort.MaxValue;
+            user32.CopyFrom(user, ext);
+            user32.Baud.Should().Be(115200u);
+        }
     }
 }

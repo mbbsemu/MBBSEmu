@@ -179,7 +179,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("PRFBUF", 0x4000, true); //Output buffer, 8kb
             Module.Memory.AllocateVariable("PRFPTR", FarPtr.Size);
             Module.Memory.AllocateVariable("OUTBSZ", intSize);
-            Module.Memory.SetWord("OUTBSZ", OUTBUF_SIZE);
+            SetInt("OUTBSZ", OUTBUF_SIZE);
             Module.Memory.AllocateVariable("INPUT", 0xFF); //255 Byte Maximum user Input
             // Per-channel arrays: 32-bit modules use uint sizes, since (ushort)(Size * channels) truncates
             // (USRACC past 193 channels, USER32 past 682) and the flat heap can hold blocks over 64KB
@@ -216,14 +216,14 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("OTHUAP", FarPtr.Size, true); //Pointer to OTHER user
             Module.Memory.AllocateVariable("OTHEXP", FarPtr.Size, true); //Pointer to OTHER user
             var ntermsPointer = Module.Memory.AllocateVariable("NTERMS", intSize); //ushort/uint number of lines
-            Module.Memory.SetWord(ntermsPointer, (ushort)_numberOfChannels); // Number of channels from Settings
+            SetInt(ntermsPointer, _numberOfChannels); // Number of channels from Settings
 
             Module.Memory.AllocateVariable("OTHUSN", intSize); //Set by onsys() or instat()
             Module.Memory.AllocateVariable("OTHUSP", 0x4, true);
             Module.Memory.AllocateVariable("NXTCMD", FarPtr.Size); //Holds Pointer to the "next command"
             Module.Memory.SetPointer("NXTCMD", Module.Memory.GetVariablePointer("INPUT"));
             Module.Memory.AllocateVariable("NMODS", intSize); //Number of Modules Installed
-            Module.Memory.SetWord("NMODS", 0x1); //set this to 1 for now
+            SetInt("NMODS", 0x1); //set this to 1 for now
             Module.Memory.AllocateVariable("MODULE", (FarPtr.Size * 0xFF), true); //Array of Module Info Pointers
             Module.Memory.AllocateVariable("**MODULE", FarPtr.Size);
             Module.Memory.SetPointer("**MODULE", Module.Memory.GetPointer("*MODULE"));
@@ -232,7 +232,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("VDAPTR", FarPtr.Size);
             Module.Memory.AllocateVariable("TJOINROU", FarPtr.Size);
             Module.Memory.AllocateVariable("VDATMP", VOLATILE_DATA_SIZE, true);
-            Module.Memory.SetWord(Module.Memory.AllocateVariable("VDASIZ", intSize), VOLATILE_DATA_SIZE);
+            SetInt(Module.Memory.AllocateVariable("VDASIZ", intSize), VOLATILE_DATA_SIZE);
             Module.Memory.AllocateVariable("BBSTTL", 0x32, true); //50 bytes for BBS Title
             Module.Memory.AllocateVariable("COMPANY", 0x32, true); //50 bytes for company name
             Module.Memory.AllocateVariable("ADDRES1", 0x32, true); //50 bytes for address line 1
@@ -240,9 +240,9 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("DATAPH", 0x20, true); // 32 bytes for phone #
             Module.Memory.AllocateVariable("LIVEPH", 0x20, true); // 32 bytes for phone #
             Module.Memory.AllocateVariable("MMUCCR", intSize); //Main Menu Credit Consumption Rate
-            Module.Memory.SetWord("MMUCCR", 1);
+            SetInt("MMUCCR", 1);
             Module.Memory.AllocateVariable("PFNLVL", intSize);
-            Module.Memory.SetWord("PFNLVL", 0);
+            SetInt("PFNLVL", 0);
             Module.Memory.AllocateVariable("VERSION", 5);
             Module.Memory.SetArray("VERSION", Encoding.ASCII.GetBytes("2.00"));
             Module.Memory.AllocateVariable("SYSCYC", FarPtr.Size);
@@ -274,12 +274,12 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("ERRCOD", intSize);
             Module.Memory.AllocateVariable("CURRENT-MCV", FarPtr.Size);
             Module.Memory.AllocateVariable("DIGALW", intSize);
-            Module.Memory.SetWord("DIGALW", 1);
+            SetInt("DIGALW", 1);
             Module.Memory.AllocateVariable("_8087", intSize);
-            Module.Memory.SetWord("_8087", 3);
+            SetInt("_8087", 3);
             Module.Memory.AllocateVariable("UIDXRF", UidxrefStruct.GetSize(Module.Is32Bit), true);
             Module.Memory.AllocateVariable("NTVARS", intSize);
-            Module.Memory.SetWord("NTVARS", 1); //We're setting the 1 defaulted below for SYSTEM
+            SetInt("NTVARS", 1); //We're setting the 1 defaulted below for SYSTEM
             Module.Memory.AllocateVariable("TXTVARS", TextvarStruct.Size * MaxTextVariables, true); //Up to 64 Text Variables per Module
             Module.Memory.SetArray("TXTVARS", new TextvarStruct("SYSTEM", new FarPtr(Segment, 9000)).Data); //Set 1st var as SYSTEM variable reference with special pointer
             Module.Memory.AllocateVariable("HDLCON", FarPtr.Size); //Handles the connection for the current User
@@ -288,7 +288,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
 
             _tfsState = Module.Memory.AllocateVariable("TFSTATE", intSize);
             _tfspst = Module.Memory.AllocateVariable("TFSPST", FarPtr.Size);
-            Module.Memory.SetWord(_tfsState, (ushort)TFStateCodes.TFSDUN);
+            SetInt(_tfsState, (int)TFStateCodes.TFSDUN);
             _tfsbuf = Module.Memory.AllocateVariable("TFSBUF", TFSBUF_MAX_LENGTH + 1);
 
             var ctypePointer = Module.Memory.AllocateVariable("CTYPE", 0x101);
@@ -374,7 +374,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.SetArray(vdaChannelPointer, ChannelDictionary[channelNumber].VDA);
 
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("VDAPTR"), vdaChannelPointer.Data);
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("USRNUM"), channelNumber);
+            SetInt("USRNUM", (short)channelNumber);
 
             var userBasePointer = Module.Memory.GetVariablePointer("USER");
             var currentUserPointer = userBasePointer + (User.Size * channelNumber); // + carries for 32-bit flat pointers
@@ -430,7 +430,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             if (channelNumber == ushort.MaxValue)
                 return;
 
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("STATUS"), (ushort)ChannelDictionary[channelNumber].GetStatus());
+            SetInt("STATUS", (int)ChannelDictionary[channelNumber].GetStatus());
 
             //Reset NXTCMD
             Module.Memory.SetPointer("NXTCMD", Module.Memory.GetVariablePointer("INPUT"));
@@ -1602,7 +1602,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             try
             {
                 _tfsStreamReader = new StreamReader(new FileStream(fullPath, FileMode.Open), Encoding.Latin1, false);
-                Module.Memory.SetWord(_tfsState, (ushort)TFStateCodes.TFSBGN);
+                SetInt(_tfsState, (int)TFStateCodes.TFSBGN);
                 Registers.AX = 1;
             }
             catch (Exception ex)
@@ -1676,7 +1676,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     break;
             }
 
-            Module.Memory.SetWord(_tfsState, (ushort)tfstate);
+            SetInt(_tfsState, (int)tfstate);
             Registers.AX = (ushort)tfstate;
         }
 
@@ -1712,7 +1712,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             _tfsStreamReader?.Close();
             _tfsStreamReader = null;
 
-            Module.Memory.SetWord(_tfsState, (ushort)TFStateCodes.TFSDUN);
+            SetInt(_tfsState, (int)TFStateCodes.TFSDUN);
         }
 
         /// <summary>
@@ -2266,8 +2266,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             //If user isn't online, return a null pointer
             if (!ChannelDictionary.TryGetValue(userNumber, out var userChannel))
             {
-                Registers.AX = 0;
-                Registers.DX = 0;
+                Registers.SetPointer(FarPtr.Empty);
                 return;
             }
 
@@ -3317,7 +3316,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("TXTVARS") + newTextVarOffset, newTextVar.Data);
 
             //Increment
-            Module.Memory.SetWord("NTVARS", (ushort)(Module.Memory.GetWord("NTVARS") + 1));
+            SetInt("NTVARS", (Module.Is32Bit ? (int)Module.Memory.GetDWord("NTVARS") : Module.Memory.GetWord("NTVARS")) + 1);
 
 #if DEBUG
             _logger.Debug($"({Module.ModuleIdentifier}) Registered Textvar \"{name}\" to {functionPointer} ({Module.Memory.GetVariablePointer("TXTVARS") + newTextVarOffset})");
@@ -3461,7 +3460,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             var stride = Module.Is32Bit ? sizeof(uint) : sizeof(ushort);
 
             for (var channel = 0; channel <= _configuration.BBSChannels; channel++)
-                Module.Memory.SetWord(resetModesPointer + (channel * stride), resetMode);
+                SetInt(resetModesPointer + (channel * stride), resetMode);
         }
 
 
@@ -4942,8 +4941,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 if (i == inputSize || input[i] == 0)
                 {
                     Module.Memory.SetPointer(margnPointer + margCount++ * FarPtr.Size, inputPointer + i);
-                    Module.Memory.SetWord("MARGC", margCount);
-                    Module.Memory.SetWord("INPLEN", (ushort)i);
+                    SetInt("MARGC", margCount);
+                    SetInt("INPLEN", i);
                     return;
                 }
 
@@ -4952,19 +4951,19 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 i++;
             }
 
-            Module.Memory.SetWord("MARGC", margCount);
+            SetInt("MARGC", margCount);
 
             //Input ended in spaces, so clear everything after the last word
             if (margCount != 0)
             {
                 var inputLength = Module.Memory.GetPointer(margnPointer + (margCount - 1) * FarPtr.Size).Offset - inputPointer.Offset;
-                Module.Memory.SetWord("INPLEN", (ushort)inputLength);
+                SetInt("INPLEN", inputLength);
                 Module.Memory.SetZero(inputPointer + inputLength, inputSize - inputLength);
             }
             else
             {
                 //margv[0] is an empty string
-                Module.Memory.SetWord("INPLEN", 0);
+                SetInt("INPLEN", 0);
                 Module.Memory.SetPointer(margvPointer, inputPointer + i);
             }
         }
@@ -5035,7 +5034,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             }
 
             var othusnPointer = Module.Memory.GetVariablePointer("OTHUSN");
-            Module.Memory.SetWord(othusnPointer, ChannelDictionary[userSession.Channel].Channel);
+            SetInt(othusnPointer, ChannelDictionary[userSession.Channel].Channel);
 
             // 32-bit modules see the 32-bit USER layout
             var userBase = Module.Is32Bit
@@ -5377,7 +5376,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         /// <param name="channel"></param>
         private void PointAtInactiveChannel(ushort channel)
         {
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("USRNUM"), channel);
+            SetInt("USRNUM", (short)channel);
 
             var userPointer = Module.Memory.GetVariablePointer("USER") + (User.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(userPointer, new byte[User.Size]);
@@ -5601,7 +5600,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             }
 
             ChannelDictionary[channelNumber].PollingRoutine = routinePointer;
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("STATUS"), 192);
+            SetInt("STATUS", 192);
 
 #if DEBUG
             _logger.Debug($"({Module.ModuleIdentifier}) Assigned Polling Routine {ChannelDictionary[channelNumber].PollingRoutine} to Channel {channelNumber}");
@@ -6318,8 +6317,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             //If user isn't online, return a null pointer
             if (!ChannelDictionary.TryGetValue(userNumber, out var userChannel))
             {
-                Registers.AX = 0;
-                Registers.DX = 0;
+                Registers.SetPointer(FarPtr.Empty);
                 return;
             }
 
@@ -8444,7 +8442,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         /// </summary>
         private void paccit()
         {
-            Module.Memory.SetWord("PFNLVL", 0);
+            SetInt("PFNLVL", 0);
         }
 
         /// <summary>
@@ -9288,7 +9286,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var sz = (ushort)Module.Memory.GetString(input, true).Length;
 
-            Module.Memory.SetWord("INPLEN", sz);
+            SetInt("INPLEN", sz);
 
             return sz;
         }

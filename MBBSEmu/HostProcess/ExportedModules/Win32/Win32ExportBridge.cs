@@ -78,7 +78,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             { 344,  new WgFunctionSpec(Majorbbs.Segment, 119,  "clsmsg",          "p",      ReturnKind.Void) },
             { 352,  new WgFunctionSpec(Majorbbs.Segment, 121,  "cncall",          "",       ReturnKind.Pointer) },
             { 353,  new WgFunctionSpec(Majorbbs.Segment, 122,  "cncchr",          "",       ReturnKind.UInt16) },
-            { 355,  new WgFunctionSpec(Majorbbs.Segment, 125,  "cncint",          "",       ReturnKind.Int16Signed) },
+            { 355,  new WgFunctionSpec(Majorbbs.Segment, 126,  "cncint",          "",       ReturnKind.LongFromDxAx) },
             { 357,  new WgFunctionSpec(Majorbbs.Segment, 126,  "cnclon",          "",       ReturnKind.LongFromDxAx) },
             { 360,  new WgFunctionSpec(Majorbbs.Segment, 130,  "cncwrd",          "",       ReturnKind.Pointer) },
             { 419,  new WgFunctionSpec(Majorbbs.Segment, 158,  "dclvda",          "i",      ReturnKind.Void) },
@@ -261,7 +261,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         foreach (var exp in other.PeFile.Exports)
                         {
-                            if (exp.Ordinal == imp.Ordinal)
+                            if (exp.Ordinal == imp.Ordinal && exp.Rva != 0)
                                 return other.PeFile.LoadedImageBase + exp.Rva;
                         }
                     }
@@ -269,7 +269,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         foreach (var exp in other.PeFile.Exports)
                         {
-                            if (string.Equals(exp.Name, imp.Name, StringComparison.OrdinalIgnoreCase))
+                            if (string.Equals(exp.Name, imp.Name, StringComparison.OrdinalIgnoreCase) && exp.Rva != 0)
                                 return other.PeFile.LoadedImageBase + exp.Rva;
                         }
                     }
@@ -443,12 +443,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
                 "GetCurrentProcessId" => regs =>
                 {
-                    regs.EAX = 0x1000;
+                    regs.EAX = Flat32MemoryCore.PROCESS_ID;
                     return 0;
                 },
                 "GetCurrentThreadId" => regs =>
                 {
-                    regs.EAX = 0x1004;
+                    regs.EAX = Flat32MemoryCore.THREAD_ID;
                     return 0;
                 },
                 "GetSystemTimeAsFileTime" => regs =>
@@ -499,10 +499,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "IsProcessorFeaturePresent" => regs =>
                 {
                     var feature = _memory.GetDWord32(regs.ESP + 4u);
-                    // Report MMX(3), SSE(6), RDTSC(8), SSE2(10), CMPXCHG8B(2) as present
+                    // Report CMPXCHG8B(2), SSE(6), RDTSC(8), SSE2(10) as present (no MMX)
                     regs.EAX = feature switch
                     {
-                        2 or 3 or 6 or 8 or 10 => 1u,
+                        2 or 6 or 8 or 10 => 1u,
                         _ => 0u
                     };
                     return 4;
@@ -564,22 +564,46 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "TlsGetValue" => regs =>
                 {
                     var idx = _memory.GetDWord32(regs.ESP + 4u);
-                    regs.EAX = _tlsValues.TryGetValue(idx, out var val) ? val : 0u;
+                    if (_tlsValues.TryGetValue(idx, out var val))
+                    {
+                        _lastError = 0; // Win32 TlsGetValue clears LastError on success so callers can tell NULL from error
+                        regs.EAX = val;
+                    }
+                    else
+                    {
+                        _lastError = 87; // ERROR_INVALID_PARAMETER
+                        regs.EAX = 0u;
+                    }
                     return 4;
                 },
                 "TlsSetValue" => regs =>
                 {
                     var idx = _memory.GetDWord32(regs.ESP + 4u);
                     var val = _memory.GetDWord32(regs.ESP + 8u);
-                    _tlsValues[idx] = val;
-                    regs.EAX = 1;
+                    if (_tlsValues.ContainsKey(idx))
+                    {
+                        _tlsValues[idx] = val;
+                        regs.EAX = 1;
+                    }
+                    else
+                    {
+                        _lastError = 87; // ERROR_INVALID_PARAMETER
+                        regs.EAX = 0;
+                    }
                     return 8;
                 },
                 "TlsFree" => regs =>
                 {
                     var idx = _memory.GetDWord32(regs.ESP + 4u);
-                    _tlsValues.Remove(idx);
-                    regs.EAX = 1;
+                    if (_tlsValues.Remove(idx))
+                    {
+                        regs.EAX = 1;
+                    }
+                    else
+                    {
+                        _lastError = 87; // ERROR_INVALID_PARAMETER
+                        regs.EAX = 0;
+                    }
                     return 4;
                 },
                 "InitializeCriticalSection" => regs =>
@@ -1193,12 +1217,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 fmtBytes,
                 new PrintfArgumentReader(_memory, FarPtr.FromUInt32(vaListAddr), 0, is32Bit: true),
                 _memory,
-                page => _memory.HasPage(page),
+                page => _memory.IsPageAccessible(page),
                 ptr => _logger.Error($"({_module.ModuleIdentifier}) Invalid Pointer in vsprintf: {ptr}"));
 
-            // Only a NULL buffer is a size query; a real buffer with a count of 0 has no room even for the terminator
+            // For _s (Secure) variants, a NULL destination buffer is an invalid parameter; otherwise it's a size query
             if (buf == 0)
-                return formatted.Length;
+                return mode == SprintfMode.Secure ? -1 : formatted.Length;
             if (count == 0)
             {
                 return mode switch
@@ -1246,7 +1270,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
 
             var input = sb.ToString();
-            var fmt = ReadCString(fmtAddr);
+            // Decode format bytes 1:1 via Latin-1 so CP437/high-bit literals and scansets match input bytes without '?' loss
+            var fmt = Encoding.Latin1.GetString(_memory.GetString32(fmtAddr, stripNull: true));
 
             int bi = 0;
             int fi = 0;
@@ -1255,10 +1280,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
             while (fi < fmt.Length)
             {
-                if (char.IsWhiteSpace(fmt[fi]))
+                if (IsAsciiSpace(fmt[fi]))
                 {
-                    while (fi < fmt.Length && char.IsWhiteSpace(fmt[fi])) fi++;
-                    while (bi < input.Length && char.IsWhiteSpace(input[bi])) bi++;
+                    while (fi < fmt.Length && IsAsciiSpace(fmt[fi])) fi++;
+                    while (bi < input.Length && IsAsciiSpace(input[bi])) bi++;
                     continue;
                 }
 
@@ -1276,7 +1301,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
                 if (fmt[fi] == '%')
                 {
-                    if (bi >= input.Length || input[bi] != '%')
+                    while (bi < input.Length && IsAsciiSpace(input[bi])) bi++;
+                    if (bi >= input.Length) return assigned == 0 ? -1 : assigned;
+                    if (input[bi] != '%')
                         break;
                     bi++;
                     fi++;
@@ -1289,7 +1316,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
                 // Width
                 int width = 0;
-                while (fi < fmt.Length && char.IsDigit(fmt[fi]))
+                while (fi < fmt.Length && IsAsciiDigit(fmt[fi]))
                 {
                     width = width * 10 + (fmt[fi] - '0');
                     fi++;
@@ -1404,8 +1431,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     continue;
                 }
 
-                // Skip leading whitespace for all other specifiers
-                while (bi < input.Length && char.IsWhiteSpace(input[bi])) bi++;
+                // Skip leading ASCII whitespace for all other specifiers
+                while (bi < input.Length && IsAsciiSpace(input[bi])) bi++;
                 if (bi >= input.Length) return assigned == 0 ? -1 : assigned;
 
                 if (spec is 'f' or 'e' or 'g' or 'E' or 'G' or 'a' or 'A')
@@ -1414,9 +1441,13 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var end = ScanFloatToken(input, bi, maxEnd);
                     if (end == bi) break;
                     var text = input.Substring(bi, end - bi);
-                    var value = text.Length >= 3 && char.IsLetter(text[^1]) && !char.IsDigit(text[0]) && text[0] != '.'
-                        ? ParseSpecialFloat(text)
-                        : double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    double value;
+                    if (IsHexFloat(text))
+                        value = ParseHexFloat(text);
+                    else if (text.Length >= 3 && char.IsLetter(text[^1]) && !IsAsciiDigit(text[0]) && text[0] != '.')
+                        value = ParseSpecialFloat(text);
+                    else
+                        value = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
                     bi = end;
                     if (!suppress)
                     {
@@ -1436,7 +1467,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var start = bi;
                     var maxEnd = width > 0 ? Math.Min(input.Length, bi + width) : input.Length;
-                    while (bi < maxEnd && !char.IsWhiteSpace(input[bi])) bi++;
+                    while (bi < maxEnd && !IsAsciiSpace(input[bi])) bi++;
                     if (bi == start) break;
                     if (!suppress)
                     {
@@ -1522,9 +1553,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             return assigned;
         }
 
+        private static bool IsAsciiSpace(char c) => c == ' ' || (c >= '\t' && c <= '\r');
+        private static bool IsAsciiDigit(char c) => c >= '0' && c <= '9';
+
         /// <summary>
-        ///     End of the longest strtod-style floating point token at input[start..maxEnd): optional sign, then digits with an
-        ///     optional '.', and an optional exponent; or inf/infinity/nan. Returns start when there is no number.
+        ///     End of the longest strtod-style floating point token at input[start..maxEnd): optional sign, then decimal or
+        ///     0x-prefixed hex digits with optional '.' and exponent; or inf/infinity/nan. Returns start when there is no number.
         /// </summary>
         private static int ScanFloatToken(string input, int start, int maxEnd)
         {
@@ -1537,12 +1571,39 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     return pos + word.Length;
             }
 
+            // C99 hexadecimal floating-point: [+-]0[xX]hex[.hex][pP[+-]dec]
+            if (pos + 1 < maxEnd && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X'))
+            {
+                var hexPos = pos + 2;
+                var hexDigits = 0;
+                while (hexPos < maxEnd && HexDigitValue(input[hexPos]) >= 0) { hexPos++; hexDigits++; }
+                if (hexPos < maxEnd && input[hexPos] == '.')
+                {
+                    hexPos++;
+                    while (hexPos < maxEnd && HexDigitValue(input[hexPos]) >= 0) { hexPos++; hexDigits++; }
+                }
+
+                if (hexDigits > 0)
+                {
+                    if (hexPos < maxEnd && (input[hexPos] == 'p' || input[hexPos] == 'P'))
+                    {
+                        var exp = hexPos + 1;
+                        if (exp < maxEnd && (input[exp] == '+' || input[exp] == '-')) exp++;
+                        var expDigits = exp;
+                        while (exp < maxEnd && IsAsciiDigit(input[exp])) exp++;
+                        if (exp > expDigits)
+                            hexPos = exp;
+                    }
+                    return hexPos;
+                }
+            }
+
             var digits = 0;
-            while (pos < maxEnd && char.IsDigit(input[pos])) { pos++; digits++; }
+            while (pos < maxEnd && IsAsciiDigit(input[pos])) { pos++; digits++; }
             if (pos < maxEnd && input[pos] == '.')
             {
                 pos++;
-                while (pos < maxEnd && char.IsDigit(input[pos])) { pos++; digits++; }
+                while (pos < maxEnd && IsAsciiDigit(input[pos])) { pos++; digits++; }
             }
             if (digits == 0)
                 return start;
@@ -1552,12 +1613,64 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 var exp = pos + 1;
                 if (exp < maxEnd && (input[exp] == '+' || input[exp] == '-')) exp++;
                 var expDigits = exp;
-                while (exp < maxEnd && char.IsDigit(input[exp])) exp++;
+                while (exp < maxEnd && IsAsciiDigit(input[exp])) exp++;
                 if (exp > expDigits)
                     pos = exp; // only consume the exponent if it has digits
             }
 
             return pos;
+        }
+
+        private static bool IsHexFloat(string text)
+        {
+            var i = (text.Length > 0 && (text[0] == '+' || text[0] == '-')) ? 1 : 0;
+            return i + 1 < text.Length && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X');
+        }
+
+        private static double ParseHexFloat(string text)
+        {
+            var i = 0;
+            var negative = false;
+            if (i < text.Length && (text[i] == '+' || text[i] == '-'))
+            {
+                negative = text[i] == '-';
+                i++;
+            }
+            i += 2; // skip "0x"
+
+            double value = 0.0;
+            while (i < text.Length)
+            {
+                var d = HexDigitValue(text[i]);
+                if (d < 0) break;
+                value = value * 16.0 + d;
+                i++;
+            }
+
+            var fracBits = 0;
+            if (i < text.Length && text[i] == '.')
+            {
+                i++;
+                while (i < text.Length)
+                {
+                    var d = HexDigitValue(text[i]);
+                    if (d < 0) break;
+                    value = value * 16.0 + d;
+                    fracBits += 4;
+                    i++;
+                }
+            }
+
+            var binExp = -fracBits;
+            if (i < text.Length && (text[i] == 'p' || text[i] == 'P'))
+            {
+                i++;
+                if (int.TryParse(text.AsSpan(i), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsedExp))
+                    binExp += parsedExp;
+            }
+
+            var result = Math.ScaleB(value, binExp);
+            return negative ? -result : result;
         }
 
         private static double ParseSpecialFloat(string text)

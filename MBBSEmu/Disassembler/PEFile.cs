@@ -23,6 +23,7 @@ namespace MBBSEmu.Disassembler
         public ushort Ordinal { get; init; }
         public string Name { get; init; }
         public uint Rva { get; init; }
+        public string Forwarder { get; init; }
     }
 
     public class PEImportEntry
@@ -108,7 +109,7 @@ namespace MBBSEmu.Disassembler
                 return false;
 
             var peOffset = BitConverter.ToInt32(data.Slice(0x3C, 4));
-            if (peOffset < 0 || peOffset + 26 > data.Length)
+            if (peOffset < 0 || peOffset > data.Length - 26)
                 return false;
 
             // Check 'PE\0\0'
@@ -127,7 +128,7 @@ namespace MBBSEmu.Disassembler
                 throw new Exception("Invalid DOS MZ header");
 
             var peOffset = BitConverter.ToInt32(data, 0x3C);
-            if (peOffset < 0 || peOffset + 24 > data.Length)
+            if (peOffset < 0 || peOffset > data.Length - 24)
                 throw new Exception("Invalid PE header offset");
 
             if (data[peOffset] != (byte)'P' || data[peOffset + 1] != (byte)'E' ||
@@ -146,6 +147,9 @@ namespace MBBSEmu.Disassembler
 
             // Optional Header (PE32)
             var optOff = coffOff + 20;
+            if (sizeOfOptionalHeader < 96 || optOff > data.Length - sizeOfOptionalHeader)
+                throw new Exception("Invalid PE optional header");
+
             var magic = BitConverter.ToUInt16(data, optOff);
             if (magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
                 throw new NotSupportedException($"Unsupported PE optional header magic: 0x{magic:X4} (only PE32 0x010B is supported)");
@@ -159,7 +163,8 @@ namespace MBBSEmu.Disassembler
             SizeOfHeaders = BitConverter.ToUInt32(data, optOff + 60);
 
             var numberOfRvaAndSizes = BitConverter.ToUInt32(data, optOff + 92);
-            var dirCount = (int)Math.Min(numberOfRvaAndSizes, 16u);
+            var maxDirs = Math.Min(16u, (uint)((sizeOfOptionalHeader - 96) / 8));
+            var dirCount = (int)Math.Min(numberOfRvaAndSizes, maxDirs);
             DataDirectories = new PEDataDirectory[16];
             for (var i = 0; i < dirCount; i++)
             {
@@ -173,6 +178,9 @@ namespace MBBSEmu.Disassembler
 
             // Section Headers (40 bytes each)
             var secOff = optOff + sizeOfOptionalHeader;
+            if ((long)secOff + (long)numberOfSections * 40 > data.Length)
+                throw new Exception("Invalid PE section table");
+
             Sections = new List<PESection>(numberOfSections);
             for (var i = 0; i < numberOfSections; i++)
             {
@@ -184,10 +192,11 @@ namespace MBBSEmu.Disassembler
                 var pointerToRawData = BitConverter.ToUInt32(data, sOff + 20);
                 var characteristics = BitConverter.ToUInt32(data, sOff + 36);
 
-                var copyLen = (int)Math.Min(sizeOfRawData, (uint)Math.Max(0, data.Length - (int)pointerToRawData));
+                var available = pointerToRawData < (uint)data.Length ? (uint)data.Length - pointerToRawData : 0u;
+                var copyLen = (int)Math.Min(sizeOfRawData, available);
                 var rawData = new byte[copyLen];
                 if (copyLen > 0)
-                    Array.Copy(data, pointerToRawData, rawData, 0, copyLen);
+                    Array.Copy(data, (int)pointerToRawData, rawData, 0, copyLen);
 
                 Sections.Add(new PESection
                 {
@@ -208,17 +217,18 @@ namespace MBBSEmu.Disassembler
 
         public int RvaToFileOffset(uint rva)
         {
-            if (rva < SizeOfHeaders && rva < FileContent.Length)
+            if (rva < SizeOfHeaders && rva < (uint)FileContent.Length)
                 return (int)rva;
 
             foreach (var sec in Sections)
             {
                 // Only the part of the section backed by file data maps to a file offset; the zero-filled virtual
-                // tail (VirtualSize > SizeOfRawData) has no bytes in the file
-                if (rva >= sec.VirtualAddress && rva < sec.VirtualAddress + sec.SizeOfRawData)
+                // tail (VirtualSize > SizeOfRawData) and raw file-alignment padding (SizeOfRawData > VirtualSize) do not
+                var mappedRaw = sec.VirtualSize != 0 ? Math.Min(sec.SizeOfRawData, sec.VirtualSize) : sec.SizeOfRawData;
+                if (rva >= sec.VirtualAddress && (rva - sec.VirtualAddress) < mappedRaw)
                 {
-                    var offset = sec.PointerToRawData + (rva - sec.VirtualAddress);
-                    if (offset < FileContent.Length)
+                    var offset = (ulong)sec.PointerToRawData + (rva - sec.VirtualAddress);
+                    if (offset < (ulong)FileContent.Length)
                         return (int)offset;
                     return -1;
                 }
@@ -269,7 +279,7 @@ namespace MBBSEmu.Disassembler
             if (functionCount < numberOfFunctions)
                 _logger?.Warn($"PE32 export table claims {numberOfFunctions} functions but the file holds {functionCount}");
 
-            var namesByIndex = new Dictionary<int, string>();
+            var namesByIndex = new Dictionary<int, List<string>>();
             if (namesOff >= 0 && ordsOff >= 0)
             {
                 var nameCount = Math.Min(numberOfNames, (uint)Math.Max(0, Math.Min((FileContent.Length - namesOff) / 4, (FileContent.Length - ordsOff) / 2)));
@@ -280,7 +290,11 @@ namespace MBBSEmu.Disassembler
                 {
                     var nameRva = BitConverter.ToUInt32(FileContent, namesOff + i * 4);
                     var ordIndex = BitConverter.ToUInt16(FileContent, ordsOff + i * 2);
-                    namesByIndex.TryAdd(ordIndex, ReadCStringAtRva(nameRva)); // first name wins over junk past a bad count
+                    var name = ReadCStringAtRva(nameRva);
+                    if (!namesByIndex.TryGetValue(ordIndex, out var list))
+                        namesByIndex[ordIndex] = list = new List<string>(1);
+                    if (!list.Contains(name))
+                        list.Add(name);
                 }
             }
 
@@ -290,13 +304,35 @@ namespace MBBSEmu.Disassembler
                 if (funcRva == 0)
                     continue;
 
-                namesByIndex.TryGetValue(i, out var name);
-                Exports.Add(new PEExport
+                // An RVA falling inside the export directory points to a "DLL.Symbol" forwarder string, not code
+                var isForwarder = funcRva >= dir.VirtualAddress && (funcRva - dir.VirtualAddress) < dir.Size;
+                var forwarder = isForwarder ? ReadCStringAtRva(funcRva) : null;
+                var rva = isForwarder ? 0u : funcRva;
+                var ordinal = (ushort)(ordinalBase + (uint)i);
+
+                if (namesByIndex.TryGetValue(i, out var names) && names.Count > 0)
                 {
-                    Ordinal = (ushort)(ordinalBase + (uint)i),
-                    Name = name,
-                    Rva = funcRva
-                });
+                    foreach (var name in names)
+                    {
+                        Exports.Add(new PEExport
+                        {
+                            Ordinal = ordinal,
+                            Name = name,
+                            Rva = rva,
+                            Forwarder = forwarder
+                        });
+                    }
+                }
+                else
+                {
+                    Exports.Add(new PEExport
+                    {
+                        Ordinal = ordinal,
+                        Name = null,
+                        Rva = rva,
+                        Forwarder = forwarder
+                    });
+                }
             }
         }
 
@@ -327,7 +363,7 @@ namespace MBBSEmu.Disassembler
                 if (lookupOff >= 0)
                 {
                     var idx = 0u;
-                    while (lookupOff + (int)(idx * 4) + 4 <= FileContent.Length)
+                    while (lookupOff + (long)idx * 4 + 4 <= FileContent.Length)
                     {
                         var thunkData = BitConverter.ToUInt32(FileContent, lookupOff + (int)(idx * 4));
                         if (thunkData == 0)
@@ -373,19 +409,19 @@ namespace MBBSEmu.Disassembler
             if (off < 0)
                 return;
 
-            var end = off + (int)dir.Size;
-            while (off + 8 <= end && off + 8 <= FileContent.Length)
+            var end = (int)Math.Min((long)off + dir.Size, FileContent.Length);
+            while (off <= end - 8)
             {
                 var pageRva = BitConverter.ToUInt32(FileContent, off);
                 var blockSize = BitConverter.ToUInt32(FileContent, off + 4);
-                if (blockSize < 8)
+                if (blockSize < 8 || blockSize > (uint)(end - off))
                     break;
 
                 var count = (int)((blockSize - 8) / 2);
                 for (var i = 0; i < count; i++)
                 {
                     var entryOff = off + 8 + i * 2;
-                    if (entryOff + 2 > FileContent.Length)
+                    if (entryOff + 2 > end)
                         break;
 
                     var entry = BitConverter.ToUInt16(FileContent, entryOff);
