@@ -155,6 +155,35 @@ namespace MBBSEmu.Memory
         public bool HasPage(ushort pageIndex) => _pages[pageIndex] != null;
 
         /// <summary>
+        ///     True when every byte of [address, address + length) can be accessed without faulting (mapped, or in the
+        ///     lazily committed stack range)
+        /// </summary>
+        public bool IsRangeAccessible(uint address, uint length)
+        {
+            if (length == 0)
+                return true;
+            var last = address + length - 1;
+            if (last < address)
+                return false;
+
+            for (var page = address >> 16; ; page++)
+            {
+                if (_pages[page] == null)
+                {
+                    var pageStart = page << 16;
+                    var pageEnd = pageStart + PAGE_MASK;
+                    var from = Math.Max(pageStart, address);
+                    var to = Math.Min(pageEnd, last);
+                    if (from < STACK_LIMIT || to >= STACK_END)
+                        return false;
+                }
+
+                if (page == last >> 16)
+                    return true;
+            }
+        }
+
+        /// <summary>
         ///     Allocates a unique virtual address in the import thunk region (0xFE000000..0xFEFFFFFF).
         /// </summary>
         public uint AllocateThunk()
@@ -713,6 +742,32 @@ namespace MBBSEmu.Memory
             var step = Math.Max(8u, 1u << (shift - 2));
             return Math.Min((size + step - 1) & ~(step - 1), 0xFF00u);
         }
+
+        /// <summary>
+        ///     AllocateVariable for blocks that may exceed 64KB (e.g. per-channel arrays with many channels); the memory is zeroed
+        /// </summary>
+        public FarPtr AllocateLargeVariable(string name, uint size, bool declarePointer = false)
+        {
+            if (TryGetVariablePointer(name, out var existing))
+            {
+                _logger?.Warn($"Attempted to re-allocate variable: {name}");
+                return existing;
+            }
+
+            var pointer = Malloc(size);
+            if (pointer.IsNull())
+                throw new OutOfMemoryException($"Unable to allocate {size} bytes for {name} in 32-bit flat heap");
+
+            RegisterVariable(name, pointer, declarePointer);
+            return pointer;
+        }
+
+        /// <summary>
+        ///     Pointers stored in flat memory are 32-bit flat addresses, so arithmetic on them must carry past 64KB
+        /// </summary>
+        public FarPtr GetPointer(ushort segment, ushort offset) => FarPtr.FromUInt32(GetDWord32(ToFlat(segment, offset)));
+
+        public FarPtr GetPointer(FarPtr pointer) => FarPtr.FromUInt32(GetDWord32(pointer.ToUInt32()));
 
         public override FarPtr Malloc(uint size)
         {

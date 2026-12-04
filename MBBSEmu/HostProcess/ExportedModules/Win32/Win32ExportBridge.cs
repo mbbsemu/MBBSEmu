@@ -670,25 +670,19 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var dst = _memory.GetDWord32(regs.ESP + 4u);
                     var val = (byte)_memory.GetDWord32(regs.ESP + 8u);
-                    var count = _memory.GetDWord32(regs.ESP + 12u);
-                    for (uint i = 0; i < count; i++)
-                        _memory.SetByte32(dst + i, val);
+                    var count = CheckedBulkCount(_memory.GetDWord32(regs.ESP + 12u), dst, "memset");
+                    _memory.FillBytes32(dst, count, val);
                     regs.EAX = dst;
                     return 0;
                 },
                 "memcpy" or "memmove" => regs =>
                 {
+                    // CopyBytes32 is overlap-safe, so it serves memcpy and memmove alike
                     var dst = _memory.GetDWord32(regs.ESP + 4u);
                     var src = _memory.GetDWord32(regs.ESP + 8u);
-                    var count = _memory.GetDWord32(regs.ESP + 12u);
+                    var count = CheckedBulkCount(_memory.GetDWord32(regs.ESP + 12u), dst, "memcpy");
                     if (count > 0 && dst != src)
-                    {
-                        var tmp = new byte[count];
-                        for (uint i = 0; i < count; i++)
-                            tmp[i] = _memory.GetByte32(src + i);
-                        for (uint i = 0; i < count; i++)
-                            _memory.SetByte32(dst + i, tmp[i]);
-                    }
+                        _memory.CopyBytes32(dst, src, count);
                     regs.EAX = dst;
                     return 0;
                 },
@@ -742,12 +736,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.Halt = true;
                     return 0;
                 },
-                _ => regs =>
-                {
-                    _logger.Warn($"({_module.ModuleIdentifier}) Unimplemented VCRUNTIME140.dll!{name} called");
-                    regs.EAX = 0;
-                    return 0;
-                }
+                //Returning 0 from an unknown function (an exception throw, fopen, a pointer return) lets the module run on
+                //in a corrupt state, so fail at the call, as KERNEL32 does
+                _ => _ => throw new NotImplementedException($"Unimplemented 32-bit CRT/VCRUNTIME import: {name}")
             };
             return GetOrCreateThunk($"VCRUNTIME140.dll!{name}", handler);
         }
@@ -897,6 +888,13 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var oldPtr = _memory.GetDWord32(regs.ESP + 4u);
                     var size = _memory.GetDWord32(regs.ESP + 8u);
+                    if (size == 0 && oldPtr != 0)
+                    {
+                        // MSVC realloc(p, 0) frees p and returns NULL
+                        _memory.Free(FarPtr.FromUInt32(oldPtr));
+                        regs.EAX = 0;
+                        return 0;
+                    }
                     regs.EAX = ReallocHeap32(oldPtr, size);
                     return 0;
                 },
@@ -907,14 +905,25 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
 
                 // UCRT stdio
-                "__stdio_common_vsprintf" or "__stdio_common_vsprintf_s" => regs =>
+                "__stdio_common_vsprintf" => regs =>
                 {
                     // (uint64 options, char *buf, size_t count, const char *fmt, _locale_t loc, va_list args)
+                    var options = _memory.GetQWord32(regs.ESP + 4u);
                     var buf = _memory.GetDWord32(regs.ESP + 12u);
                     var count = _memory.GetDWord32(regs.ESP + 16u);
                     var fmt = _memory.GetDWord32(regs.ESP + 20u);
                     var vaList = _memory.GetDWord32(regs.ESP + 28u);
-                    regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, vaList));
+                    var mode = (options & CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0 ? SprintfMode.Standard : SprintfMode.Legacy;
+                    regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, vaList, mode));
+                    return 0;
+                },
+                "__stdio_common_vsprintf_s" => regs =>
+                {
+                    var buf = _memory.GetDWord32(regs.ESP + 12u);
+                    var count = _memory.GetDWord32(regs.ESP + 16u);
+                    var fmt = _memory.GetDWord32(regs.ESP + 20u);
+                    var vaList = _memory.GetDWord32(regs.ESP + 28u);
+                    regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, vaList, SprintfMode.Secure));
                     return 0;
                 },
                 "__stdio_common_vsscanf" => regs =>
@@ -947,7 +956,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var buf = _memory.GetDWord32(regs.ESP + 4u);
                     var count = _memory.GetDWord32(regs.ESP + 8u);
                     var fmt = _memory.GetDWord32(regs.ESP + 12u);
-                    regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, regs.ESP + 16u));
+                    var mode = name == "snprintf" ? SprintfMode.Standard : SprintfMode.Legacy;
+                    regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, regs.ESP + 16u, mode));
                     return 0;
                 },
                 "sscanf" => regs =>
@@ -1021,13 +1031,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = 0; // EXCEPTION_CONTINUE_SEARCH
                     return 0;
                 },
-                _ => regs =>
-                {
-                    _logger.Warn($"({_module.ModuleIdentifier}) Unimplemented CRT!{name} called");
-                    regs.EAX = 0;
-                    return 0;
-                }
+                //MSVCRT/UCRT also export the memory functions VCRUNTIME140 implements (memcpy, memset, ...): use those,
+                //and let VCRUNTIME's resolver fail anything neither knows
+                _ => null
             };
+            if (handler == null)
+                return ResolveVcRuntimeImport(imp);
             return GetOrCreateThunk($"CRT!{name}", handler);
         }
 
@@ -1047,8 +1056,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         private uint ReallocHeap32(uint oldPtr, uint newSize)
         {
             var newPtr = AllocateHeap32(newSize);
-            if (oldPtr == 0 || newPtr == 0 || newSize == 0)
-                return newPtr;
+            if (oldPtr == 0 || newPtr == 0)
+                return newPtr; // on failure the old block stays valid
 
             var oldSize = _memory.GetAllocatedMemorySize(FarPtr.FromUInt32(oldPtr));
             var copyLen = oldSize >= 0 ? Math.Min((uint)oldSize, newSize) : newSize;
@@ -1130,7 +1139,36 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             return 0;
         }
 
-        private int DoVsprintf(uint buf, uint count, uint fmtAddr, uint vaListAddr)
+        /// <summary>
+        ///     _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR in the UCRT options argument (C99 vsnprintf)
+        /// </summary>
+        private const ulong CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR = 1UL << 1;
+
+        /// <summary>
+        ///     How a counted sprintf handles output that doesn't fit in count bytes (with its terminator)
+        /// </summary>
+        private enum SprintfMode
+        {
+            /// <summary>C99 snprintf: truncate to count-1 + NUL, return the full length</summary>
+            Standard,
+            /// <summary>_snprintf/_vsnprintf: exactly count chars fit without a NUL and return count; longer stores count chars, no NUL, returns -1</summary>
+            Legacy,
+            /// <summary>_s variants: output that doesn't fit is an error: buf[0] = NUL, return -1</summary>
+            Secure
+        }
+
+        /// <summary>
+        ///     A size_t count for a bulk memory operation; past int.MaxValue it can't be a real buffer in the 32-bit
+        ///     address space, so it's reported as the access violation the copy would hit
+        /// </summary>
+        private static int CheckedBulkCount(uint count, uint address, string function)
+        {
+            if (count > int.MaxValue)
+                throw new AccessViolationException($"{function} of 0x{count:X8} bytes at 0x{address:X8} runs past the 32-bit address space");
+            return (int)count;
+        }
+
+        private int DoVsprintf(uint buf, uint count, uint fmtAddr, uint vaListAddr, SprintfMode mode = SprintfMode.Standard)
         {
             var fmtBytes = _memory.GetString32(fmtAddr, stripNull: true);
             var formatted = PrintfFormatter.Format(
@@ -1140,18 +1178,31 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 page => _memory.HasPage(page),
                 ptr => _logger.Error($"({_module.ModuleIdentifier}) Invalid Pointer in vsprintf: {ptr}"));
 
-            if (buf != 0 && count > 0)
-            {
-                var toWrite = count == uint.MaxValue
-                    ? formatted.Length
-                    : (int)Math.Min((uint)formatted.Length, count - 1u);
+            // A NULL buffer or zero count is a size query
+            if (buf == 0 || count == 0)
+                return formatted.Length;
 
-                for (var i = 0; i < toWrite; i++)
-                    _memory.SetByte32(buf + (uint)i, formatted[i]);
-                _memory.SetByte32(buf + (uint)toWrite, 0);
+            var length = (uint)formatted.Length;
+            if (count == uint.MaxValue || length < count)
+            {
+                _memory.SetBytes32(buf, formatted);
+                _memory.SetByte32(buf + length, 0);
+                return formatted.Length;
             }
 
-            return formatted.Length;
+            switch (mode)
+            {
+                case SprintfMode.Standard:
+                    _memory.SetBytes32(buf, formatted.AsSpan(0, (int)(count - 1)));
+                    _memory.SetByte32(buf + count - 1, 0);
+                    return formatted.Length;
+                case SprintfMode.Legacy:
+                    _memory.SetBytes32(buf, formatted.AsSpan(0, (int)count));
+                    return length == count ? formatted.Length : -1;
+                default:
+                    _memory.SetByte32(buf, 0);
+                    return -1;
+            }
         }
 
         private int DoVsscanf(uint bufAddr, uint count, uint fmtAddr, uint vaListAddr)

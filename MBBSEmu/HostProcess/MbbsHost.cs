@@ -1253,7 +1253,16 @@ namespace MBBSEmu.HostProcess
                     {
                         var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
                         var args = new Queue<uint>(new[] { 0u, 1u, dll.PeFile.LoadedImageBase });
-                        module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+                        var dllMainResult = module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+
+                        //DllMain returning FALSE, or crashing (Execute32 disables the module), means the CRT isn't initialized:
+                        //running _INIT_ on top of that would only crash again against half-initialized state
+                        if (module.ModuleConfig.ModuleEnabled == false || dllMainResult.EAX == 0)
+                        {
+                            module.ModuleConfig.ModuleEnabled = false;
+                            Logger.Error($"({module.ModuleIdentifier}:{dll.FileName}) DllMain failed (EAX={dllMainResult.EAX}); module disabled and _INIT_ not run");
+                            return;
+                        }
                     }
                 }
             }

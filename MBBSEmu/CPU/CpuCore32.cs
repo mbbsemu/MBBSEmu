@@ -1807,7 +1807,8 @@ namespace MBBSEmu.CPU
                 var src = Registers.ESI;
                 var dst = Registers.EDI;
                 if ((ulong)src + total <= 0x1_0000_0000UL && (ulong)dst + total <= 0x1_0000_0000UL &&
-                    (dst <= src || dst - src >= total))
+                    (dst <= src || dst - src >= total) &&
+                    _memory.IsRangeAccessible(src, total) && _memory.IsRangeAccessible(dst, total))
                 {
                     _memory.CopyBytes32(dst, src, (int)total);
                     Registers.ESI = src + total;
@@ -1839,7 +1840,7 @@ namespace MBBSEmu.CPU
             {
                 var total = (uint)(Registers.ECX * (uint)width);
                 var dst = Registers.EDI;
-                if ((ulong)dst + total <= 0x1_0000_0000UL)
+                if ((ulong)dst + total <= 0x1_0000_0000UL && _memory.IsRangeAccessible(dst, total))
                 {
                     _memory.FillPattern32(dst, (int)Registers.ECX, width, Registers.EAX);
                     Registers.EDI = dst + total;

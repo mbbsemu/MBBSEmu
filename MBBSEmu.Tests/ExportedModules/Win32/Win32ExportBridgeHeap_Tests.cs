@@ -99,5 +99,100 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("strstr", false, haystack, CString("zz")).Should().Be(0u);
             Call("strstr", false, haystack, CString("")).Should().Be(haystack);
         }
-    }
+
+        [Fact]
+        public void Realloc_ToZero_FreesAndReturnsNull()
+        {
+            var a = Call("malloc", false, 48);
+            Call("realloc", false, a, 0).Should().Be(0u);
+            Call("malloc", false, 48).Should().Be(a, "the block was freed");
+        }
+
+        [Fact]
+        public void HeapReAlloc_ToZero_ReleasesOldBlock()
+        {
+            var heap = Call("GetProcessHeap", true);
+            var a = Call("HeapAlloc", true, heap, 0, 48);
+            var b = Call("HeapReAlloc", true, heap, 0, a, 0);
+            b.Should().NotBe(0u, "HeapReAlloc to zero bytes returns a zero-size block");
+            Call("HeapAlloc", true, heap, 0, 48).Should().Be(a, "the old block was released");
+        }
+
+        [Fact]
+        public void UnimplementedCrtImport_ThrowsAtCall()
+        {
+            Action act = () => Call("_CxxThrowException", false, 0, 0);
+            act.Should().Throw<NotImplementedException>().WithMessage("*_CxxThrowException*");
+        }
+
+        [Fact]
+        public void Memmove_Overlapping_And_Memset()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.SetBytes32(buf, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+            Call("memmove", false, buf + 2, buf, 6).Should().Be(buf + 2);
+            _memory.GetBytes32(buf, 8).ToArray().Should().Equal(1, 2, 1, 2, 3, 4, 5, 6);
+
+            Call("memset", false, buf, 0x41, 3);
+            _memory.GetBytes32(buf, 4).ToArray().Should().Equal(0x41, 0x41, 0x41, 2);
+        }
+
+        [Fact]
+        public void Memcpy_CountPastAddressSpace_IsAnAccessViolation()
+        {
+            var buf = Call("malloc", false, 16);
+            Action act = () => Call("memcpy", false, buf, buf + 8, 0xFFFFFFF0);
+            act.Should().Throw<AccessViolationException>();
+        }
+
+        private string ReadString(uint ptr, int max) =>
+            Encoding.Latin1.GetString(_memory.GetBytes32(ptr, max).ToArray());
+
+        [Fact]
+        public void Snprintf_Standard_TruncatesWithTerminatorAndReturnsFullLength()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("snprintf", false, buf, 4, CString("abcdef")).Should().Be(6u);
+            ReadString(buf, 5).Should().Be("abc\0\u00AA");
+        }
+
+        [Fact]
+        public void Underscore_Snprintf_Legacy_NoTerminatorAndMinusOneOnTruncation()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("_snprintf", false, buf, 4, CString("abcdef")).Should().Be(0xFFFFFFFFu);
+            ReadString(buf, 5).Should().Be("abcd\u00AA");
+
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("_snprintf", false, buf, 4, CString("abcd")).Should().Be(4u, "an exact fit returns count without a terminator");
+            ReadString(buf, 5).Should().Be("abcd\u00AA");
+
+            Call("_snprintf", false, buf, 8, CString("ab")).Should().Be(2u);
+            ReadString(buf, 3).Should().Be("ab\0");
+        }
+
+        [Theory]
+        [InlineData(2UL, 6u)]           // STANDARD_SNPRINTF_BEHAVIOR (vsnprintf)
+        [InlineData(1UL, 0xFFFFFFFFu)]  // LEGACY_VSPRINTF_NULL_TERMINATION (_vsnprintf)
+        public void StdioCommonVsprintf_HonoursOptions(ulong options, uint expected)
+        {
+            var buf = Call("malloc", false, 16);
+            var fmt = CString("abcdef");
+            Call("__stdio_common_vsprintf", false, (uint)options, (uint)(options >> 32), buf, 4, fmt, 0, 0).Should().Be(expected);
+        }
+
+        [Fact]
+        public void StdioCommonVsprintfS_TruncationIsAnError()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("__stdio_common_vsprintf_s", false, 0, 0, buf, 4, CString("abcdef"), 0, 0).Should().Be(0xFFFFFFFFu);
+            _memory.GetByte32(buf).Should().Be(0);
+
+            Call("__stdio_common_vsprintf_s", false, 0, 0, buf, 8, CString("abc"), 0, 0).Should().Be(3u);
+            ReadString(buf, 4).Should().Be("abc\0");
+        }
+}
 }

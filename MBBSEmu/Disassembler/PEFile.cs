@@ -213,8 +213,9 @@ namespace MBBSEmu.Disassembler
 
             foreach (var sec in Sections)
             {
-                var span = Math.Max(sec.VirtualSize, sec.SizeOfRawData);
-                if (rva >= sec.VirtualAddress && rva < sec.VirtualAddress + span)
+                // Only the part of the section backed by file data maps to a file offset; the zero-filled virtual
+                // tail (VirtualSize > SizeOfRawData) has no bytes in the file
+                if (rva >= sec.VirtualAddress && rva < sec.VirtualAddress + sec.SizeOfRawData)
                 {
                     var offset = sec.PointerToRawData + (rva - sec.VirtualAddress);
                     if (offset < FileContent.Length)

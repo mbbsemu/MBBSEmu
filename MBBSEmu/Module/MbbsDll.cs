@@ -101,6 +101,15 @@ namespace MBBSEmu.Module
             if (PEFile.IsPE32(fileData))
             {
                 PeFile = new PEFile(_logger, fullNeFilePath, fileData);
+
+                //Segment:offset patches have no meaning for a flat PE32 image; absolute file-offset patches (above) still apply
+                if (modulePatches != null)
+                {
+                    foreach (var p in modulePatches.Where(x => (bool)x?.Enabled && x.Addresses?.Count > 0 &&
+                                 string.Compare(x.CRC32, fileCRC32, StringComparison.InvariantCultureIgnoreCase) == 0))
+                        _logger.Warn($"Patch {p.Name} not applied: segment:offset address patches aren't supported for 32-bit PE32 module {file}; use an absolute offset patch");
+                }
+
                 return true;
             }
 

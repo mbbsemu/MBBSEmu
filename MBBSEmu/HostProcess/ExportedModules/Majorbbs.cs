@@ -175,10 +175,16 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.AllocateVariable("OUTBSZ", intSize);
             Module.Memory.SetWord("OUTBSZ", OUTBUF_SIZE);
             Module.Memory.AllocateVariable("INPUT", 0xFF); //255 Byte Maximum user Input
-            Module.Memory.AllocateVariable("USER", (ushort)(User.Size * _numberOfChannels), true);
+            // Per-channel arrays: 32-bit modules use uint sizes, since (ushort)(Size * channels) truncates
+            // (USRACC past 193 channels, USER32 past 682) and the flat heap can hold blocks over 64KB
+            FarPtr AllocatePerChannel(string name, ushort elementSize, bool declarePointer = false) => Module.Is32Bit
+                ? Module.FlatMemory.AllocateLargeVariable(name, (uint)elementSize * (uint)_numberOfChannels, declarePointer)
+                : Module.Memory.AllocateVariable(name, (ushort)(elementSize * _numberOfChannels), declarePointer);
+
+            AllocatePerChannel("USER", User.Size, declarePointer: true);
             if (Module.Is32Bit)
             {
-                Module.Memory.AllocateVariable("USER32", (ushort)(User32.Size * _numberOfChannels));
+                AllocatePerChannel("USER32", User32.Size);
                 Module.Memory.AllocateVariable("*USRPTR32", FarPtr.Size);
                 Module.Memory.AllocateVariable("BGNEDT_PTR", FarPtr.Size);
             }
@@ -186,18 +192,18 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 SetUserModuleState((ushort)channel, session.UsrPtr.State, session.UsrPtr.Substt);
             Module.Memory.AllocateVariable("*USRPTR", 0x4); //pointer to the current USER record
             Module.Memory.AllocateVariable("STATUS", intSize); //ushort/uint Status
-            Module.Memory.AllocateVariable("RSMODES", (ushort)(intSize * _numberOfChannels), true);
+            AllocatePerChannel("RSMODES", intSize, declarePointer: true);
             Module.Memory.AllocateVariable("CHANNEL", 0x1FE); //255 channels * 2 bytes
             Module.Memory.AllocateVariable("MARGC", intSize);
             Module.Memory.AllocateVariable("MARGN", 0x200); //max 128 pointers * 4 bytes each
             Module.Memory.AllocateVariable("MARGV", 0x200); //max 128 pointers * 4 bytes each
             Module.Memory.AllocateVariable("INPLEN", intSize);
             Module.Memory.AllocateVariable("USRNUM", intSize);
-            var usraccPointer = Module.Memory.AllocateVariable("USRACC", (ushort)(UserAccount.Size * _numberOfChannels), true);
+            var usraccPointer = AllocatePerChannel("USRACC", UserAccount.Size, declarePointer: true);
             var usaptrPointer = Module.Memory.AllocateVariable("USAPTR", 0x4);
             Module.Memory.SetArray(usaptrPointer, usraccPointer.Data);
 
-            var usrExtPointer = Module.Memory.AllocateVariable("EXTUSR", (ushort)(ExtUser.Size * _numberOfChannels), true);
+            var usrExtPointer = AllocatePerChannel("EXTUSR", ExtUser.Size, declarePointer: true);
             var extPtrPointer = Module.Memory.AllocateVariable("EXTPTR", 0x4);
             Module.Memory.SetArray(extPtrPointer, usrExtPointer.Data);
 
@@ -365,8 +371,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             Module.Memory.SetWord(Module.Memory.GetVariablePointer("USRNUM"), channelNumber);
 
             var userBasePointer = Module.Memory.GetVariablePointer("USER");
-            var currentUserPointer = new FarPtr(userBasePointer.Data);
-            currentUserPointer.Offset += (ushort)(User.Size * channelNumber);
+            var currentUserPointer = userBasePointer + (User.Size * channelNumber); // + carries for 32-bit flat pointers
 
             //Update User Array and Update Pointer to point to this user
             Module.Memory.SetArray(currentUserPointer, ChannelDictionary[channelNumber].UsrPtr.Data);
@@ -383,14 +388,12 @@ namespace MBBSEmu.HostProcess.ExportedModules
             }
 
             var userAccBasePointer = Module.Memory.GetVariablePointer("USRACC");
-            var currentUserAccPointer = new FarPtr(userAccBasePointer.Data);
-            currentUserAccPointer.Offset += (ushort)(UserAccount.Size * channelNumber);
+            var currentUserAccPointer = userAccBasePointer + (UserAccount.Size * channelNumber); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(currentUserAccPointer, ChannelDictionary[channelNumber].UsrAcc.Data);
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("USAPTR"), currentUserAccPointer.Data);
 
             var userExtAccBasePointer = Module.Memory.GetVariablePointer("EXTUSR");
-            var currentExtUserAccPointer = new FarPtr(userExtAccBasePointer.Data);
-            currentExtUserAccPointer.Offset += (ushort)(ExtUser.Size * channelNumber);
+            var currentExtUserAccPointer = userExtAccBasePointer + (ExtUser.Size * channelNumber); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(currentExtUserAccPointer, ChannelDictionary[channelNumber].ExtUsrAcc.Data);
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("EXTPTR"), currentExtUserAccPointer.Data);
 
@@ -511,13 +514,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 var user32 = new User32(Module.Memory.GetArray(user32Pointer, User32.Size));
                 user32.CopyTo(ChannelDictionary[channel].UsrPtr);
                 // Keep 16-bit USER array in sync for host/test inspection
-                Module.Memory.SetArray(userPointer.Segment,
-                    (ushort)(userPointer.Offset + (User.Size * channel)), ChannelDictionary[channel].UsrPtr.Data);
+                Module.Memory.SetArray(userPointer + (User.Size * channel), ChannelDictionary[channel].UsrPtr.Data);
             }
             else
             {
-                ChannelDictionary[channel].UsrPtr.Data = Module.Memory.GetArray(userPointer.Segment,
-                    (ushort)(userPointer.Offset + (User.Size * channel)), User.Size).ToArray();
+                ChannelDictionary[channel].UsrPtr.Data = Module.Memory.GetArray(userPointer + (User.Size * channel), User.Size).ToArray();
             }
 
             //We Verify it exists as Unit Tests won't call SetState() which would establish the VDA for that Channel
@@ -5003,16 +5004,13 @@ namespace MBBSEmu.HostProcess.ExportedModules
             var othusnPointer = Module.Memory.GetVariablePointer("OTHUSN");
             Module.Memory.SetWord(othusnPointer, ChannelDictionary[userSession.Channel].Channel);
 
-            var userBase = new FarPtr(Module.Memory.GetVariablePointer("USER").Data);
-            userBase.Offset += (ushort)(User.Size * userSession.Channel);
+            var userBase = Module.Memory.GetVariablePointer("USER") + (User.Size * userSession.Channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("OTHUSP"), userBase.Data);
 
-            var userAccBase = new FarPtr(Module.Memory.GetVariablePointer("USRACC").Data);
-            userAccBase.Offset += (ushort)(UserAccount.Size * userSession.Channel);
+            var userAccBase = Module.Memory.GetVariablePointer("USRACC") + (UserAccount.Size * userSession.Channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("OTHUAP"), userAccBase.Data);
 
-            var userExtAcc = new FarPtr(Module.Memory.GetVariablePointer("EXTUSR").Data);
-            userExtAcc.Offset += (ushort)(ExtUser.Size * userSession.Channel);
+            var userExtAcc = Module.Memory.GetVariablePointer("EXTUSR") + (ExtUser.Size * userSession.Channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("OTHEXP"), userExtAcc.Data);
 
 #if DEBUG
@@ -5345,17 +5343,14 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             Module.Memory.SetWord(Module.Memory.GetVariablePointer("USRNUM"), channel);
 
-            var userPointer = new FarPtr(Module.Memory.GetVariablePointer("USER").Data);
-            userPointer.Offset += (ushort)(User.Size * channel);
+            var userPointer = Module.Memory.GetVariablePointer("USER") + (User.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(userPointer, new byte[User.Size]);
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("*USRPTR"), userPointer.Data);
 
-            var userAccPointer = new FarPtr(Module.Memory.GetVariablePointer("USRACC").Data);
-            userAccPointer.Offset += (ushort)(UserAccount.Size * channel);
+            var userAccPointer = Module.Memory.GetVariablePointer("USRACC") + (UserAccount.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("USAPTR"), userAccPointer.Data);
 
-            var extUserPointer = new FarPtr(Module.Memory.GetVariablePointer("EXTUSR").Data);
-            extUserPointer.Offset += (ushort)(ExtUser.Size * channel);
+            var extUserPointer = Module.Memory.GetVariablePointer("EXTUSR") + (ExtUser.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("EXTPTR"), extUserPointer.Data);
 
             //Nothing written to an idle channel's VDA is kept, so all idle channels share one

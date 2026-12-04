@@ -30,15 +30,15 @@ namespace MBBSEmu.HostProcess.Structs
             var m = new ModuleStruct();
             m.descrp = data[..DESCRP_SIZE].ToArray();
             // 3 bytes padding after descrp[25] for 4-byte pointer alignment in Win32 PE32
-            m.lonrou.FromSpan(data.Slice(28, FarPtr.Size));
-            m.sttrou.FromSpan(data.Slice(32, FarPtr.Size));
-            m.stsrou.FromSpan(data.Slice(36, FarPtr.Size));
-            m.injrou.FromSpan(data.Slice(40, FarPtr.Size));
-            m.lofrou.FromSpan(data.Slice(44, FarPtr.Size));
-            m.huprou.FromSpan(data.Slice(48, FarPtr.Size));
-            m.mcurou.FromSpan(data.Slice(52, FarPtr.Size));
-            m.dlarou.FromSpan(data.Slice(56, FarPtr.Size));
-            m.finrou.FromSpan(data.Slice(60, FarPtr.Size));
+            m.lonrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(28, 4)));
+            m.sttrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(32, 4)));
+            m.stsrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(36, 4)));
+            m.injrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(40, 4)));
+            m.lofrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(44, 4)));
+            m.huprou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(48, 4)));
+            m.mcurou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(52, 4)));
+            m.dlarou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(56, 4)));
+            m.finrou = FarPtr.FromUInt32(BitConverter.ToUInt32(data.Slice(60, 4)));
             return m;
         }
 

@@ -46,8 +46,7 @@ namespace MBBSEmu.HostProcess.Structs
         {
             get
             {
-                ReadOnlySpan<byte> btvFileStructSpan = Data;
-                return new FarPtr(btvFileStructSpan.Slice(128, 4));
+                return ReadPointer(128);
             }
             set => Array.Copy(value.Data, 0, Data, 128, 4);
         }
@@ -63,6 +62,13 @@ namespace MBBSEmu.HostProcess.Structs
 
         public bool Is32Bit { get; }
 
+        /// <summary>
+        ///     32-bit layouts hold flat addresses, so their pointers are flat (arithmetic carries past 64KB)
+        /// </summary>
+        private FarPtr ReadPointer(int offset) => Is32Bit
+            ? FarPtr.FromUInt32(BitConverter.ToUInt32(Data, offset))
+            : new FarPtr(Data, offset);
+
         private int KeyOffset => Is32Bit ? 136 : 134;
         private int DataOffset => Is32Bit ? 140 : 138;
         private int LastKnOffset => Is32Bit ? 144 : 142;
@@ -75,8 +81,7 @@ namespace MBBSEmu.HostProcess.Structs
         {
             get
             {
-                ReadOnlySpan<byte> btvFileStructSpan = Data;
-                return new FarPtr(btvFileStructSpan.Slice(KeyOffset, 4));
+                return ReadPointer(KeyOffset);
             }
             set => Array.Copy(value.Data, 0, Data, KeyOffset, 4);
         }
@@ -88,8 +93,7 @@ namespace MBBSEmu.HostProcess.Structs
         {
             get
             {
-                ReadOnlySpan<byte> btvFileStructSpan = Data;
-                return new FarPtr(btvFileStructSpan.Slice(DataOffset, 4));
+                return ReadPointer(DataOffset);
             }
             set => Array.Copy(value.Data, 0, Data, DataOffset, 4);
         }

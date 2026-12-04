@@ -12,33 +12,40 @@ namespace MBBSEmu.HostProcess.Structs
     {
         public bool Is32Bit { get; }
 
+        /// <summary>
+        ///     32-bit layouts hold flat addresses, so their pointers are flat (arithmetic carries past 64KB)
+        /// </summary>
+        private FarPtr ReadPointer(int offset) => Is32Bit
+            ? FarPtr.FromUInt32(BitConverter.ToUInt32(Data, offset))
+            : new FarPtr(Data, offset);
+
         public FarPtr fldspc
         {
-            get => new FarPtr(Data);
+            get => ReadPointer(0);
             set => Array.Copy(value.Data, 0, Data, 0, FarPtr.Size);
         }
 
         public FarPtr flddat
         {
-            get => new FarPtr(Data, 4);
+            get => ReadPointer(4);
             set => Array.Copy(value.Data, 0, Data, 4, FarPtr.Size);
         }
 
         public FarPtr mbpunc
         {
-            get => new FarPtr(Data, 8);
+            get => ReadPointer(8);
             set => Array.Copy(value.Data, 0, Data, 8, FarPtr.Size);
         }
 
         public FarPtr newans
         {
-            get => new FarPtr(Data, 12);
+            get => ReadPointer(12);
             set => Array.Copy(value.Data, 0, Data, 12, FarPtr.Size);
         }
 
         public FarPtr fldvfy
         {
-            get => new FarPtr(Data, 16);
+            get => ReadPointer(16);
             set => Array.Copy(value.Data, 0, Data, 16, FarPtr.Size);
         }
 
@@ -188,7 +195,7 @@ namespace MBBSEmu.HostProcess.Structs
 
         public FarPtr ftmptr
         {
-            get => new FarPtr(Data, Is32Bit ? 172 : 153);
+            get => ReadPointer(Is32Bit ? 172 : 153);
             set => Array.Copy(value.Data, 0, Data, Is32Bit ? 172 : 153, FarPtr.Size);
         }
 
@@ -200,7 +207,7 @@ namespace MBBSEmu.HostProcess.Structs
 
         public FarPtr altptr
         {
-            get => new FarPtr(Data, Is32Bit ? 180 : 158);
+            get => ReadPointer(Is32Bit ? 180 : 158);
             set => Array.Copy(value.Data, 0, Data, Is32Bit ? 180 : 158, FarPtr.Size);
         }
 

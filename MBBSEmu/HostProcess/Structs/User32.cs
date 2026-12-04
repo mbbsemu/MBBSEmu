@@ -121,13 +121,13 @@ namespace MBBSEmu.HostProcess.Structs
 
         public FarPtr Clsptr
         {
-            get => new FarPtr(new ReadOnlySpan<byte>(Data).Slice(0x48, 4));
+            get => FarPtr.FromUInt32(BitConverter.ToUInt32(Data, 0x48));
             set => Array.Copy(value.Data, 0, Data, 0x48, FarPtr.Size);
         }
 
         public FarPtr Polrou
         {
-            get => new FarPtr(new ReadOnlySpan<byte>(Data).Slice(0x4C, 4));
+            get => FarPtr.FromUInt32(BitConverter.ToUInt32(Data, 0x4C));
             set => Array.Copy(value.Data, 0, Data, 0x4C, FarPtr.Size);
         }
 

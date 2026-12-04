@@ -47,6 +47,20 @@ namespace MBBSEmu.Memory
         /// <param name="size"></param>
         /// <param name="declarePointer"></param>
         /// <returns></returns>
+        /// <summary>
+        ///     Registers an already allocated block under a variable name (for allocations larger than AllocateVariable's
+        ///     ushort size), optionally declaring a "*name" pointer variable to it
+        /// </summary>
+        protected void RegisterVariable(string name, FarPtr pointer, bool declarePointer)
+        {
+            _variablePointerDictionary[name] = pointer;
+            if (declarePointer)
+            {
+                var variablePointer = AllocateVariable($"*{name}", 0x4, declarePointer: false);
+                (this as IMemoryCore).SetArray(variablePointer, pointer.Data);
+            }
+        }
+
         public FarPtr AllocateVariable(string name, ushort size, bool declarePointer = false)
         {
             if (!string.IsNullOrEmpty(name) && _variablePointerDictionary.ContainsKey(name))
