@@ -250,6 +250,9 @@ namespace MBBSEmu.Memory
                 while (true)
                 {
                     var candidate = _nextImageAddress;
+                    if ((ulong)candidate + alignedSize > THUNK_BASE)
+                        throw new OutOfMemoryException(
+                            $"No free range of 0x{alignedSize:X} bytes below 0x{THUNK_BASE:X8} to map PE32 image {peFile.FileName}");
                     var startPage = candidate >> 16;
                     var endPage = (uint)(((ulong)candidate + alignedSize - 1) >> 16);
                     var free = true;

@@ -130,5 +130,31 @@ namespace MBBSEmu.Tests.Memory
                     memory.GetByte32(loadBase + rva).Should().Be(0, $"{sec.Name} padding at RVA 0x{rva:X}");
             }
         }
+
+        [Fact]
+        public void MapPEImage_NoFreeRange_ThrowsInsteadOfLooping()
+        {
+            var bytes = PatchedImage(0x10000000);
+            var peOffset = BitConverter.ToInt32(bytes, 0x3C);
+            BitConverter.GetBytes(0xF0000000u).CopyTo(bytes, peOffset + 0x18 + 0x38); // SizeOfImage
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+
+            Action map = () => new Flat32MemoryCore(_logger).MapPEImage(pe);
+            map.Should().Throw<OutOfMemoryException>();
+        }
+
+        [Fact]
+        public void PEFile_ExportCountsPastEndOfFile_AreClamped()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var good = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var exportDirOffset = good.RvaToFileOffset(good.DataDirectories[0].VirtualAddress);
+
+            BitConverter.GetBytes(0x7FFFFFFFu).CopyTo(bytes, exportDirOffset + 20); // NumberOfFunctions
+            BitConverter.GetBytes(0x7FFFFFFFu).CopyTo(bytes, exportDirOffset + 24); // NumberOfNames
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+
+            pe.Exports.Should().Contain(e => e.Name == "_init__mbbsemu");
+        }
 }
 }

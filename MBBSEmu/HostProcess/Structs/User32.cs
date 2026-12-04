@@ -159,7 +159,9 @@ namespace MBBSEmu.HostProcess.Structs
             Countr = u.Countr;
             Pfnacc = u.Pfnacc;
             Flags = u.Flags;
-            Baud = u.Baud;
+            // The 16-bit record holds at most 65535: keep a larger 32-bit value unless the session changed it
+            if (Math.Min(Baud, ushort.MaxValue) != u.Baud)
+                Baud = u.Baud;
             Crdrat = u.Crdrat;
             Nazapc = u.Nazapc;
             Linlim = u.Linlim;
@@ -179,7 +181,7 @@ namespace MBBSEmu.HostProcess.Structs
             u.Countr = (short)Countr;
             u.Pfnacc = (short)Pfnacc;
             u.Flags = Flags;
-            u.Baud = (ushort)Baud;
+            u.Baud = (ushort)Math.Min(Baud, ushort.MaxValue);
             u.Crdrat = (short)Crdrat;
             u.Nazapc = (short)Nazapc;
             u.Linlim = (short)Linlim;

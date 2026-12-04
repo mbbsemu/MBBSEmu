@@ -264,18 +264,27 @@ namespace MBBSEmu.Disassembler
             if (funcOff < 0)
                 return;
 
+            // A malformed header can claim more entries than the file holds: only read what's there
+            var functionCount = Math.Min(numberOfFunctions, (uint)Math.Max(0, (FileContent.Length - funcOff) / 4));
+            if (functionCount < numberOfFunctions)
+                _logger?.Warn($"PE32 export table claims {numberOfFunctions} functions but the file holds {functionCount}");
+
             var namesByIndex = new Dictionary<int, string>();
             if (namesOff >= 0 && ordsOff >= 0)
             {
-                for (var i = 0; i < numberOfNames; i++)
+                var nameCount = Math.Min(numberOfNames, (uint)Math.Max(0, Math.Min((FileContent.Length - namesOff) / 4, (FileContent.Length - ordsOff) / 2)));
+                if (nameCount < numberOfNames)
+                    _logger?.Warn($"PE32 export table claims {numberOfNames} names but the file holds {nameCount}");
+
+                for (var i = 0; i < nameCount; i++)
                 {
                     var nameRva = BitConverter.ToUInt32(FileContent, namesOff + i * 4);
                     var ordIndex = BitConverter.ToUInt16(FileContent, ordsOff + i * 2);
-                    namesByIndex[ordIndex] = ReadCStringAtRva(nameRva);
+                    namesByIndex.TryAdd(ordIndex, ReadCStringAtRva(nameRva)); // first name wins over junk past a bad count
                 }
             }
 
-            for (var i = 0; i < numberOfFunctions; i++)
+            for (var i = 0; i < functionCount; i++)
             {
                 var funcRva = BitConverter.ToUInt32(FileContent, funcOff + i * 4);
                 if (funcRva == 0)

@@ -5004,7 +5004,10 @@ namespace MBBSEmu.HostProcess.ExportedModules
             var othusnPointer = Module.Memory.GetVariablePointer("OTHUSN");
             Module.Memory.SetWord(othusnPointer, ChannelDictionary[userSession.Channel].Channel);
 
-            var userBase = Module.Memory.GetVariablePointer("USER") + (User.Size * userSession.Channel); // + carries for 32-bit flat pointers
+            // 32-bit modules see the 32-bit USER layout
+            var userBase = Module.Is32Bit
+                ? GetUser32Pointer(userSession.Channel)
+                : Module.Memory.GetVariablePointer("USER") + (User.Size * userSession.Channel);
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("OTHUSP"), userBase.Data);
 
             var userAccBase = Module.Memory.GetVariablePointer("USRACC") + (UserAccount.Size * userSession.Channel); // + carries for 32-bit flat pointers
@@ -5346,6 +5349,13 @@ namespace MBBSEmu.HostProcess.ExportedModules
             var userPointer = Module.Memory.GetVariablePointer("USER") + (User.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(userPointer, new byte[User.Size]);
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("*USRPTR"), userPointer.Data);
+
+            if (Module.Is32Bit)
+            {
+                var user32Pointer = GetUser32Pointer(channel);
+                Module.Memory.SetArray(user32Pointer, new byte[User32.Size]);
+                Module.Memory.SetPointer("*USRPTR32", user32Pointer);
+            }
 
             var userAccPointer = Module.Memory.GetVariablePointer("USRACC") + (UserAccount.Size * channel); // + carries for 32-bit flat pointers
             Module.Memory.SetArray(Module.Memory.GetVariablePointer("USAPTR"), userAccPointer.Data);

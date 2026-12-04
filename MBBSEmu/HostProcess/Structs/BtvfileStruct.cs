@@ -72,7 +72,8 @@ namespace MBBSEmu.HostProcess.Structs
         private int KeyOffset => Is32Bit ? 136 : 134;
         private int DataOffset => Is32Bit ? 140 : 138;
         private int LastKnOffset => Is32Bit ? 144 : 142;
-        private int KeyLenOffset => Is32Bit ? 146 : 144;
+        // 32-bit: int lastkn is 4 bytes like int reclen, so keylns[24] (shorts) is at 148 and ends exactly at Size32
+        private int KeyLenOffset => Is32Bit ? 148 : 144;
 
         /// <summary>
         ///     key for searching, etc.
@@ -104,7 +105,13 @@ namespace MBBSEmu.HostProcess.Structs
         public ushort lastkn
         {
             get => BitConverter.ToUInt16(Data, LastKnOffset);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, LastKnOffset, 2);
+            set
+            {
+                if (Is32Bit)
+                    Array.Copy(BitConverter.GetBytes((int)value), 0, Data, LastKnOffset, 4);
+                else
+                    Array.Copy(BitConverter.GetBytes(value), 0, Data, LastKnOffset, 2);
+            }
         }
 
         public void SetKeyLength(ushort key, ushort keyLength)

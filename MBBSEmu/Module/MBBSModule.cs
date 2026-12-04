@@ -431,6 +431,8 @@ namespace MBBSEmu.Module
             try
             {
                 var entryVa = entryPoint.ToUInt32();
+                var savedExportedState = ExportedModuleDictionary.Values.OfType<ExportedModuleBase>()
+                    .Select(m => (m, m.Registers, m.ActiveArgMap32, m.ModuleDll)).ToList();
                 for (ushort i = 0; i < ModuleDlls.Count; i++)
                 {
                     var dll = ModuleDlls[i];
@@ -462,6 +464,15 @@ namespace MBBSEmu.Module
                 finally
                 {
                     _activeExecutionUnits32.RemoveAt(_activeExecutionUnits32.Count - 1);
+
+                    // A nested execution re-pointed every exported module at its own CPU registers, argument map and DLL;
+                    // the import that made the nested call must carry on with its caller's
+                    foreach (var (exported, registers, argMap, moduleDll) in savedExportedState)
+                    {
+                        exported.Registers = registers;
+                        exported.ActiveArgMap32 = argMap;
+                        exported.ModuleDll = moduleDll;
+                    }
                 }
 
                 ExecutionUnits.Enqueue(executionUnit);
