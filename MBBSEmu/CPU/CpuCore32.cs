@@ -949,15 +949,15 @@ namespace MBBSEmu.CPU
             {
                 case 1:
                     var d1 = ReadOp8(0); var s1 = ReadOp8(1);
-                    WriteOp8(0, ExecAlu8(0, d1, s1)); WriteOp8(1, d1);
+                    var r1 = ExecAlu8(0, d1, s1); WriteOp8(1, d1); WriteOp8(0, r1);
                     break;
                 case 2:
                     var d2 = ReadOp16(0); var s2 = ReadOp16(1);
-                    WriteOp16(0, ExecAlu16(0, d2, s2)); WriteOp16(1, d2);
+                    var r2 = ExecAlu16(0, d2, s2); WriteOp16(1, d2); WriteOp16(0, r2);
                     break;
                 case 4:
                     var d4 = ReadOp32(0); var s4 = ReadOp32(1);
-                    WriteOp32(0, ExecAlu32(0, d4, s4)); WriteOp32(1, d4);
+                    var r4 = ExecAlu32(0, d4, s4); WriteOp32(1, d4); WriteOp32(0, r4);
                     break;
             }
         }

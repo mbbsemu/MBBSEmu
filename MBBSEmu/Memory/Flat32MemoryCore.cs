@@ -214,6 +214,13 @@ namespace MBBSEmu.Memory
         }
 
         /// <summary>
+        ///     A 64KB page an image can't be mapped to: already in use, or reserved even before it's touched (the null
+        ///     page, TEB and lazily committed stack below STACK_END, and the thunk region / halt sentinel at the top)
+        /// </summary>
+        private bool IsPageUnavailableForImage(uint page) =>
+            _pages[page] != null || page < (STACK_END >> 16) || page >= (THUNK_BASE >> 16);
+
+        /// <summary>
         ///     Maps a PE32 image into flat 32-bit memory (headers + all sections) and applies base relocations if relocated.
         ///     Returns the actual base address where the image was loaded.
         /// </summary>
@@ -230,7 +237,7 @@ namespace MBBSEmu.Memory
                 var endPage = (uint)(((ulong)loadBase + alignedSize - 1) >> 16);
                 for (var p = startPage; p <= endPage; p++)
                 {
-                    if (_pages[p] != null)
+                    if (IsPageUnavailableForImage(p))
                     {
                         collision = true;
                         break;
@@ -248,7 +255,7 @@ namespace MBBSEmu.Memory
                     var free = true;
                     for (var p = startPage; p <= endPage; p++)
                     {
-                        if (_pages[p] != null)
+                        if (IsPageUnavailableForImage(p))
                         {
                             free = false;
                             break;
@@ -279,11 +286,13 @@ namespace MBBSEmu.Memory
             if (headerBytes > 0)
                 SetBytes32(loadBase, peFile.FileContent.AsSpan(0, headerBytes));
 
-            // Map each section
+            // Map each section: like the Windows loader, only min(SizeOfRawData, VirtualSize) bytes; the rest of the raw
+            // data is file-alignment padding that could overwrite the start of the next section
             foreach (var sec in peFile.Sections)
             {
-                if (sec.RawData.Length > 0)
-                    SetBytes32(loadBase + sec.VirtualAddress, sec.RawData);
+                var length = sec.VirtualSize != 0 ? Math.Min(sec.RawData.Length, (int)sec.VirtualSize) : sec.RawData.Length;
+                if (length > 0)
+                    SetBytes32(loadBase + sec.VirtualAddress, sec.RawData.AsSpan(0, length));
             }
 
             // Apply base relocations if loaded at a different address than preferred ImageBase

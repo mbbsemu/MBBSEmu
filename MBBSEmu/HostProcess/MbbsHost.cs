@@ -553,8 +553,7 @@ namespace MBBSEmu.HostProcess
             {
                 if (!m.MainModuleDll.EntryPoints.TryGetValue(routine, out var routineEntryPoint)) continue;
 
-                if (routineEntryPoint.Segment != 0 &&
-                    routineEntryPoint.Offset != 0)
+                if (IsRoutineRegistered(m, routineEntryPoint))
                 {
 #if DEBUG
                     Logger.Info($"Calling {routine} on module {m.ModuleIdentifier} for channel {channel}");
@@ -803,11 +802,19 @@ namespace MBBSEmu.HostProcess
             .ToList();
 
         /// <summary>
+        ///     Whether a module routine pointer is set. A 32-bit flat address can have a low word of 0 (0x10010000), so any
+        ///     non-null flat pointer counts; 16-bit keeps its original segment and offset check.
+        /// </summary>
+        internal static bool IsRoutineRegistered(MbbsModule module, FarPtr routine) => module.Is32Bit
+            ? !routine.IsNull()
+            : routine.Segment != 0 && routine.Offset != 0;
+
+        /// <summary>
         ///     Modules with a Login Routine, in the order they're called
         /// </summary>
         private List<MbbsModule> LogonModules() => EnabledModules()
             .Where(m => m.MainModuleDll.EntryPoints.TryGetValue("lonrou", out var lonrou) &&
-                        lonrou.Segment != 0 && lonrou.Offset != 0)
+                        IsRoutineRegistered(m, lonrou))
             .ToList();
 
         /// <summary>

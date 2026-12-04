@@ -4,6 +4,7 @@ using MBBSEmu.Logging;
 using MBBSEmu.Memory;
 using MBBSEmu.Resources;
 using System;
+using System.Linq;
 using Xunit;
 
 namespace MBBSEmu.Tests.Memory
@@ -86,5 +87,48 @@ namespace MBBSEmu.Tests.Memory
 
             memory.GetBytes32(imageBase, (int)pe.SizeOfImage).ToArray().Should().Equal(imageCopy);
         }
-    }
+
+        private static byte[] PatchedImage(uint imageBase)
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var peOffset = BitConverter.ToInt32(bytes, 0x3C);
+            BitConverter.GetBytes(imageBase).CopyTo(bytes, peOffset + 0x18 + 0x1C);
+            return bytes;
+        }
+
+        [Theory]
+        [InlineData(0x00200000u)] // inside the not-yet-committed stack
+        [InlineData(0x00000000u)] // null page
+        [InlineData(0xFE000000u)] // thunk region
+        public void MapPEImage_PreferredBaseInReservedRange_IsRelocated(uint preferredBase)
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", PatchedImage(preferredBase));
+
+            var loadBase = memory.MapPEImage(pe);
+
+            loadBase.Should().NotBe(preferredBase);
+            (loadBase >= Flat32MemoryCore.STACK_END && loadBase + pe.SizeOfImage <= Flat32MemoryCore.THUNK_BASE).Should().BeTrue();
+            memory.GetWord32(loadBase).Should().Be(0x5A4D);
+        }
+
+        [Fact]
+        public void MapPEImage_CopiesOnlyVirtualSizeOfEachSection()
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var loadBase = memory.MapPEImage(pe);
+
+            foreach (var sec in pe.Sections.Where(s => s.VirtualSize != 0 && s.RawData.Length > s.VirtualSize))
+            {
+                // Padding between VirtualSize and the next section (or the image end) must stay zero
+                var nextStart = pe.Sections.Where(s => s.VirtualAddress > sec.VirtualAddress).Select(s => s.VirtualAddress)
+                    .DefaultIfEmpty(pe.SizeOfImage).Min();
+                var end = Math.Min(sec.VirtualAddress + (uint)sec.RawData.Length, nextStart);
+                for (var rva = sec.VirtualAddress + sec.VirtualSize; rva < end; rva++)
+                    memory.GetByte32(loadBase + rva).Should().Be(0, $"{sec.Name} padding at RVA 0x{rva:X}");
+            }
+        }
+}
 }

@@ -467,6 +467,17 @@ namespace MBBSEmu.Module
                 ExecutionUnits.Enqueue(executionUnit);
                 return resultRegisters;
             }
+            catch (NestedExecutionCrashedException) when (depth > 0)
+            {
+                // Already reported by the innermost execution: keep unwinding to the outermost one
+                throw;
+            }
+            catch (NestedExecutionCrashedException)
+            {
+                // The crash in a nested execution was reported and the module disabled there; the outermost execution
+                // just stops, rather than its CPU running on with a bogus return value from the nested call
+                return new CpuRegisters { EAX = 1, Halt = true };
+            }
             catch (Exception e)
             {
                 ModuleConfig.ModuleEnabled = false;
@@ -478,6 +489,11 @@ namespace MBBSEmu.Module
 
                 _logger.Error($"({ModuleIdentifier}) CRASH: {e.Message}");
                 _logger.Error($"Crash log saved to: {fileName}");
+
+                // A nested execution (a callback made while servicing an import) can't just return: the outer CPU would
+                // carry on with EAX=1 as the callback's result. Unwind to the outermost execution, which stops.
+                if (depth > 0)
+                    throw new NestedExecutionCrashedException(e);
 
                 return new CpuRegisters { EAX = 1, Halt = true };
             }
@@ -500,6 +516,12 @@ namespace MBBSEmu.Module
                 _logger.Error($"Unable to load {dllToLoad}");
                 return;
             }
+
+            // A module is either all 16-bit NE or all 32-bit PE32: the two run on different CPU and memory cores
+            if (ModuleDlls.Count > 0 && requiredDll.Is32Bit != ModuleDlls[0].Is32Bit)
+                throw new InvalidOperationException(
+                    $"({ModuleConfig.ModuleIdentifier}) {dllToLoad} is a {(requiredDll.Is32Bit ? "32-bit PE32" : "16-bit NE")} DLL, " +
+                    $"but {ModuleDlls[0].FileName} is {(ModuleDlls[0].Is32Bit ? "32-bit PE32" : "16-bit NE")}; mixing them in one module isn't supported");
 
             if (requiredDll.Is32Bit)
             {

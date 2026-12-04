@@ -260,5 +260,20 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("sscanf", false, CString("-5"), CString("%I64d"), v).Should().Be(1u);
             _memory.GetQWord32(v).Should().Be(unchecked((ulong)-5L));
         }
+
+        [Fact]
+        public void CountedSprintf_CountZeroWithBuffer_IsNotASizeQuery()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.FillBytes32(buf, 16, 0xAA);
+            var fmt = CString("abc");
+
+            Call("_snprintf", false, buf, 0, fmt).Should().Be(0xFFFFFFFFu, "legacy: nothing fits");
+            Call("snprintf", false, buf, 0, fmt).Should().Be(3u, "C99: full length");
+            Call("__stdio_common_vsprintf_s", false, 0, 0, buf, 0, fmt, 0, 0).Should().Be(0xFFFFFFFFu);
+            _memory.GetByte32(buf).Should().Be(0xAA, "count 0 writes nothing");
+
+            Call("_snprintf", false, 0, 0, fmt).Should().Be(3u, "a NULL buffer is a size query");
+        }
 }
 }

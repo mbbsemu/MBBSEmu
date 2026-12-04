@@ -1222,9 +1222,18 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 page => _memory.HasPage(page),
                 ptr => _logger.Error($"({_module.ModuleIdentifier}) Invalid Pointer in vsprintf: {ptr}"));
 
-            // A NULL buffer or zero count is a size query
-            if (buf == 0 || count == 0)
+            // Only a NULL buffer is a size query; a real buffer with a count of 0 has no room even for the terminator
+            if (buf == 0)
                 return formatted.Length;
+            if (count == 0)
+            {
+                return mode switch
+                {
+                    SprintfMode.Standard => formatted.Length,      // C99: nothing written, full length returned
+                    SprintfMode.Legacy => formatted.Length == 0 ? 0 : -1,
+                    _ => -1                                        // _s: no room is an error
+                };
+            }
 
             var length = (uint)formatted.Length;
             if (count == uint.MaxValue || length < count)
