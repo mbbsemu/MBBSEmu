@@ -137,25 +137,36 @@ namespace MBBSEmu.HostProcess.Structs
             set => Data[0x50] = value;
         }
 
-        public static User32 FromUser(User u) => new User32
+        public static User32 FromUser(User u)
         {
-            UserClass = u.UserClass,
-            State = u.State,
-            Substt = u.Substt,
-            Lofstt = u.Lofstt,
-            Usetmr = u.Usetmr,
-            Minut4 = u.Minut4,
-            Countr = u.Countr,
-            Pfnacc = u.Pfnacc,
-            Flags = u.Flags,
-            Baud = u.Baud,
-            Crdrat = u.Crdrat,
-            Nazapc = u.Nazapc,
-            Linlim = u.Linlim,
-            Clsptr = u.Clsptr,
-            Polrou = u.Polrou,
-            Lcstat = u.lcstat
-        };
+            var user32 = new User32();
+            user32.CopyFrom(u);
+            return user32;
+        }
+
+        /// <summary>
+        ///     Updates only the fields that map to the 16-bit USER struct, leaving the rest of the record
+        ///     (keys at +0x04..+0x17 and the bytes after lcstat) untouched
+        /// </summary>
+        public void CopyFrom(User u)
+        {
+            UserClass = u.UserClass;
+            State = u.State;
+            Substt = u.Substt;
+            Lofstt = u.Lofstt;
+            Usetmr = u.Usetmr;
+            Minut4 = u.Minut4;
+            Countr = u.Countr;
+            Pfnacc = u.Pfnacc;
+            Flags = u.Flags;
+            Baud = u.Baud;
+            Crdrat = u.Crdrat;
+            Nazapc = u.Nazapc;
+            Linlim = u.Linlim;
+            Clsptr = u.Clsptr;
+            Polrou = u.Polrou;
+            Lcstat = u.lcstat;
+        }
 
         public void CopyTo(User u)
         {

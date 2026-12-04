@@ -322,12 +322,14 @@ namespace MBBSEmu.Module
         {
             if (Is32Bit)
             {
+                //16-bit callers only pass C `int` arguments here (callers passing pointers use Execute32 with a
+                //Queue<uint>), so each word is sign-extended to a 32-bit int: -1 (0xFFFF) becomes 0xFFFFFFFF
                 Queue<uint> args32 = null;
                 if (initialStackValues != null && initialStackValues.Count > 0)
                 {
                     args32 = new Queue<uint>(initialStackValues.Count);
                     while (initialStackValues.TryDequeue(out var v))
-                        args32.Enqueue(v);
+                        args32.Enqueue((uint)(int)(short)v);
                 }
                 return Execute32(entryPoint, channelNumber, bypassSetState, args32);
             }

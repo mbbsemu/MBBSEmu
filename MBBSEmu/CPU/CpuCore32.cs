@@ -461,14 +461,14 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Cvtsi2ss: Op_Sse_Cvtsi2ss(); break;
                 case Mnemonic.Cvtsd2ss: Op_Sse_Cvtsd2ss(); break;
                 case Mnemonic.Cvtss2sd: Op_Sse_Cvtss2sd(); break;
-                case Mnemonic.Cvttsd2si: WriteOp32(0, (uint)(int)Math.Truncate(ReadXmmDouble(1))); break;
-                case Mnemonic.Cvtsd2si: WriteOp32(0, (uint)(int)Math.Round(ReadXmmDouble(1), MidpointRounding.ToEven)); break;
+                case Mnemonic.Cvttsd2si: WriteOp32(0, ConvertToInt32Indefinite(Math.Truncate(ReadXmmDouble(1)))); break;
+                case Mnemonic.Cvtsd2si: WriteOp32(0, ConvertToInt32Indefinite(RoundMxcsr(ReadXmmDouble(1)))); break;
                 case Mnemonic.Pcmpeqb: Op_Sse_Pcmpeqb(); break;
                 case Mnemonic.Pcmpeqw: Op_Sse_Pcmpeqw(); break;
                 case Mnemonic.Pcmpeqd: Op_Sse_Pcmpeqd(); break;
                 case Mnemonic.Pmovmskb: Op_Sse_Pmovmskb(); break;
-                case Mnemonic.Cvttss2si: WriteOp32(0, (uint)(int)MathF.Truncate(ReadXmmFloat(1))); break;
-                case Mnemonic.Cvtss2si: WriteOp32(0, (uint)(int)MathF.Round(ReadXmmFloat(1), MidpointRounding.ToEven)); break;
+                case Mnemonic.Cvttss2si: WriteOp32(0, ConvertToInt32Indefinite(Math.Truncate((double)ReadXmmFloat(1)))); break;
+                case Mnemonic.Cvtss2si: WriteOp32(0, ConvertToInt32Indefinite(RoundMxcsr(ReadXmmFloat(1)))); break;
 
                 // --- x87 FPU ---
                 case Mnemonic.Fld: Op_Fld(); break;
@@ -510,7 +510,12 @@ namespace MBBSEmu.CPU
                     break;
                 case Mnemonic.Fxch:
                     var i0 = Registers.Fpu.GetStackPointer(Register.ST0);
-                    var i1 = Registers.Fpu.GetStackPointer(_ins.OpCount > 0 ? _ins.Op0Register : Register.ST1);
+                    var i1 = Registers.Fpu.GetStackPointer(_ins.OpCount switch
+                    {
+                        0 => Register.ST1,
+                        1 => _ins.Op0Register,
+                        _ => _ins.Op1Register
+                    });
                     (FpuStack[i0], FpuStack[i1]) = (FpuStack[i1], FpuStack[i0]);
                     break;
                 case Mnemonic.Fcom:
@@ -549,8 +554,10 @@ namespace MBBSEmu.CPU
                     Registers.Fpu.StatusWord = 0;
                     Registers.Fpu.SetStackTop(7);
                     break;
-                case Mnemonic.Fincstp: Registers.Fpu.PushStackTop(); break;
-                case Mnemonic.Fdecstp: Registers.Fpu.PopStackTop(); break;
+                // PushStackTop() is this emulator's "push" direction (see FpuPush), so FINCSTP (pop-like)
+                // maps to PopStackTop() and FDECSTP (push-like) maps to PushStackTop(), matching CPUCore.
+                case Mnemonic.Fincstp: Registers.Fpu.PopStackTop(); break;
+                case Mnemonic.Fdecstp: Registers.Fpu.PushStackTop(); break;
 
                 default:
                     throw new NotImplementedException($"Unimplemented 32-bit x86 instruction at 0x{eip:X8}: {_ins} (Mnemonic={_ins.Mnemonic})");
@@ -1642,10 +1649,36 @@ namespace MBBSEmu.CPU
 
         // *** Bit Operations ***
 
+        /// <summary>
+        ///     Converts an already-rounded double to a 32-bit integer the way SSE CVT*2SI does:
+        ///     NaN and out-of-range values produce the integer indefinite value 0x80000000.
+        /// </summary>
+        private static uint ConvertToInt32Indefinite(double value)
+        {
+            if (double.IsNaN(value) || value < int.MinValue || value > int.MaxValue)
+                return 0x80000000;
+            return (uint)(int)value;
+        }
+
+        /// <summary>
+        ///     Rounds a value using the rounding control in MXCSR bits 13-14
+        /// </summary>
+        private double RoundMxcsr(double value) => ((_mxcsr >> 13) & 3) switch
+        {
+            0 => Math.Round(value, MidpointRounding.ToEven),
+            1 => Math.Floor(value),
+            2 => Math.Ceiling(value),
+            _ => Math.Truncate(value)
+        };
+
         private void Op_BitTest(int mode) // 0=BT, 1=BTS, 2=BTR, 3=BTC
         {
             var size = GetOpSize(0);
             int bitIndex = size == 2 ? (short)ReadOp16(1) : (int)ReadOp32(1);
+
+            // An immediate bit index is masked to the operand size; only a register index addresses a bit string
+            if (_ins.Op1Kind != OpKind.Register)
+                bitIndex &= size * 8 - 1;
             if (_ins.Op0Kind == OpKind.Register)
             {
                 var bit = bitIndex & (size * 8 - 1);

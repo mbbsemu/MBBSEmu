@@ -550,18 +550,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var oldPtr = _memory.GetDWord32(regs.ESP + 12u);
                     var bytes = _memory.GetDWord32(regs.ESP + 16u);
-                    var newPtr = AllocateHeap32(bytes);
-                    if (oldPtr != 0 && newPtr != 0 && bytes > 0)
-                    {
-                        var copyLen = (int)Math.Min(bytes, 0xFFFFu);
-                        for (var i = 0; i < copyLen; i++)
-                        {
-                            var srcPage = (ushort)((oldPtr + (uint)i) >> 16);
-                            if (!_memory.HasPage(srcPage)) break;
-                            _memory.SetByte32(newPtr + (uint)i, _memory.GetByte32(oldPtr + (uint)i));
-                        }
-                    }
-                    regs.EAX = newPtr;
+                    regs.EAX = ReallocHeap32(oldPtr, bytes);
                     return 16;
                 },
                 "TlsAlloc" => regs =>
@@ -660,12 +649,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = 437;
                     return 0;
                 },
-                _ => regs =>
-                {
-                    _logger.Warn($"({_module.ModuleIdentifier}) Unimplemented KERNEL32.dll!{name} called");
-                    regs.EAX = 0;
-                    return 0;
-                }
+                //KERNEL32 is stdcall, so an unknown function's argument bytes can't be popped correctly;
+                //fail loudly rather than return with a corrupted ESP
+                _ => _ => throw new NotImplementedException($"Unimplemented 32-bit KERNEL32.dll import: {name}")
             };
             return GetOrCreateThunk($"KERNEL32.dll!{name}", handler);
         }
@@ -908,18 +894,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var oldPtr = _memory.GetDWord32(regs.ESP + 4u);
                     var size = _memory.GetDWord32(regs.ESP + 8u);
-                    var newPtr = AllocateHeap32(size);
-                    if (oldPtr != 0 && newPtr != 0 && size > 0)
-                    {
-                        var copyLen = (int)Math.Min(size, 0xFFFFu);
-                        for (var i = 0; i < copyLen; i++)
-                        {
-                            var srcPage = (ushort)((oldPtr + (uint)i) >> 16);
-                            if (!_memory.HasPage(srcPage)) break;
-                            _memory.SetByte32(newPtr + (uint)i, _memory.GetByte32(oldPtr + (uint)i));
-                        }
-                    }
-                    regs.EAX = newPtr;
+                    regs.EAX = ReallocHeap32(oldPtr, size);
                     return 0;
                 },
                 "free" => regs => 0,
@@ -1057,6 +1032,28 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         {
             var allocSize = Math.Max(bytes, 1u);
             return _memory.Malloc(allocSize).ToUInt32();
+        }
+
+        /// <summary>
+        ///     Allocates a new block of newSize bytes and copies min(oldSize, newSize) bytes from oldPtr into it
+        /// </summary>
+        private uint ReallocHeap32(uint oldPtr, uint newSize)
+        {
+            var newPtr = AllocateHeap32(newSize);
+            if (oldPtr == 0 || newPtr == 0 || newSize == 0)
+                return newPtr;
+
+            var oldSize = _memory.GetAllocatedMemorySize(FarPtr.FromUInt32(oldPtr));
+            var copyLen = oldSize >= 0 ? Math.Min((uint)oldSize, newSize) : newSize;
+            for (uint i = 0; i < copyLen; i++)
+            {
+                //Unknown old block size: stop at unmapped memory rather than fault
+                if (oldSize < 0 && !_memory.HasPage((ushort)((oldPtr + i) >> 16))) break;
+                _memory.SetByte32(newPtr + i, _memory.GetByte32(oldPtr + i));
+            }
+
+            _memory.Free(FarPtr.FromUInt32(oldPtr));
+            return newPtr;
         }
 
         private string ReadCString(uint addr)

@@ -375,7 +375,10 @@ namespace MBBSEmu.HostProcess.ExportedModules
             if (Module.Is32Bit)
             {
                 var currentUser32Pointer = GetUser32Pointer(channelNumber);
-                Module.Memory.SetArray(currentUser32Pointer, User32.FromUser(ChannelDictionary[channelNumber].UsrPtr).Data);
+                //Update only the mapped fields so 32-bit-only bytes (keys, etc.) written by the module survive
+                var user32 = new User32(Module.Memory.GetArray(currentUser32Pointer, User32.Size));
+                user32.CopyFrom(ChannelDictionary[channelNumber].UsrPtr);
+                Module.Memory.SetArray(currentUser32Pointer, user32.Data);
                 Module.Memory.SetPointer("*USRPTR32", currentUser32Pointer);
             }
 
