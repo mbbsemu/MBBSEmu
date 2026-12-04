@@ -82,6 +82,7 @@ namespace MBBSEmu.CPU
         public void Reset32(uint stackTop)
         {
             Registers.Zero();
+            Registers.SetEF(0); // a pooled unit mustn't carry flags (DF in particular: the ABI requires DF=0 on entry) between runs
             Array.Clear(_xmm, 0, _xmm.Length);
             _mxcsr = 0x1F80;
             Registers.ESP = stackTop;
@@ -1677,6 +1678,7 @@ namespace MBBSEmu.CPU
                 var res = (ushort)((dst << c) | (src >> (16 - c)));
                 WriteOp16(0, res);
                 EvalSzp16(res);
+                if (c == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
             }
             else
             {
@@ -1686,6 +1688,7 @@ namespace MBBSEmu.CPU
                 var res = (dst << count) | (src >> (32 - count));
                 WriteOp32(0, res);
                 EvalSzp32(res);
+                if (count == 1) Registers.OverflowFlag = ((res ^ dst) & 0x80000000u) != 0; // sign changed
             }
         }
 
@@ -1703,6 +1706,7 @@ namespace MBBSEmu.CPU
                 var res = (ushort)((dst >> c) | (src << (16 - c)));
                 WriteOp16(0, res);
                 EvalSzp16(res);
+                if (c == 1) Registers.OverflowFlag = ((res ^ dst) & 0x8000) != 0; // sign changed
             }
             else
             {
@@ -1712,6 +1716,7 @@ namespace MBBSEmu.CPU
                 var res = (dst >> count) | (src << (32 - count));
                 WriteOp32(0, res);
                 EvalSzp32(res);
+                if (count == 1) Registers.OverflowFlag = ((res ^ dst) & 0x80000000u) != 0; // sign changed
             }
         }
 

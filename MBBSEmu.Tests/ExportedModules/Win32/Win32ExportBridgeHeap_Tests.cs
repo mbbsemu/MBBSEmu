@@ -275,5 +275,15 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
 
             Call("_snprintf", false, 0, 0, fmt).Should().Be(3u, "a NULL buffer is a size query");
         }
+
+        [Fact]
+        public void PurecallAndTerminateProcess_AreCrashes_NotNormalReturns()
+        {
+            Action purecall = () => Call("_purecall", false);
+            purecall.Should().Throw<InvalidOperationException>().WithMessage("*Pure virtual*");
+
+            Action terminate = () => Call("TerminateProcess", true, 0xFFFFFFFF, 3);
+            terminate.Should().Throw<InvalidOperationException>().WithMessage("*exit code 3*");
+        }
 }
 }

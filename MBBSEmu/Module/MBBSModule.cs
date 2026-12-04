@@ -427,6 +427,7 @@ namespace MBBSEmu.Module
             Queue<uint> initialStackValues32 = null)
         {
             ExecutionUnit executionUnit = null;
+            var started = false;
             var depth = _executionDepth++;
             try
             {
@@ -459,6 +460,7 @@ namespace MBBSEmu.Module
                 ICpuRegisters resultRegisters;
                 try
                 {
+                    started = true;
                     resultRegisters = executionUnit.Execute32(entryVa, channelNumber, bypassSetState, initialStackValues32, stackTop);
                 }
                 finally
@@ -475,7 +477,6 @@ namespace MBBSEmu.Module
                     }
                 }
 
-                ExecutionUnits.Enqueue(executionUnit);
                 return resultRegisters;
             }
             catch (NestedExecutionCrashedException) when (depth > 0)
@@ -492,7 +493,8 @@ namespace MBBSEmu.Module
             catch (Exception e)
             {
                 ModuleConfig.ModuleEnabled = false;
-                var registers = executionUnit?.ModuleCpuRegisters;
+                // A unit taken from the pool still holds its previous run's registers until this run starts
+                var registers = started ? executionUnit?.ModuleCpuRegisters : null;
                 var crashReport = new CrashReport(this, registers, e);
                 var fileName = crashReport.Save();
 
@@ -511,6 +513,10 @@ namespace MBBSEmu.Module
             finally
             {
                 _executionDepth--;
+
+                // Back to the pool whether the run finished or crashed (Execute32 resets the CPU before each run)
+                if (executionUnit != null)
+                    ExecutionUnits.Enqueue(executionUnit);
             }
         }
 

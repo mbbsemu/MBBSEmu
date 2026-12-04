@@ -266,9 +266,20 @@ namespace MBBSEmu.HostProcess
         /// </summary>
         public void Start(List<ModuleConfiguration> moduleConfigurations)
         {
-            //Load Modules
-            foreach (var m in moduleConfigurations)
-                AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
+            //Load Modules; one whose initialization fails (e.g. a 32-bit DllMain) is left out rather than stopping startup
+            foreach (var m in moduleConfigurations.ToList())
+            {
+                try
+                {
+                    AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
+                }
+                catch (ModuleInitializationException e)
+                {
+                    Logger.Error($"{e.Message}; removing module");
+                    moduleConfigurations.RemoveAll(x => x.ModuleIdentifier == m.ModuleIdentifier);
+                    RemoveModuleArtifacts(m.ModuleIdentifier);
+                }
+            }
 
             //Remove any modules that did not properly initialize
             var modulesToRemove = _modules.Values
@@ -1306,8 +1317,8 @@ namespace MBBSEmu.HostProcess
                         if (module.ModuleConfig.ModuleEnabled == false || dllMainResult.EAX == 0)
                         {
                             module.ModuleConfig.ModuleEnabled = false;
-                            Logger.Error($"({module.ModuleIdentifier}:{dll.FileName}) DllMain failed (EAX={dllMainResult.EAX}); module disabled and _INIT_ not run");
-                            return;
+                            throw new ModuleInitializationException(
+                                $"({module.ModuleIdentifier}:{dll.FileName}) DllMain failed (EAX={dllMainResult.EAX}); _INIT_ not run");
                         }
                     }
                 }

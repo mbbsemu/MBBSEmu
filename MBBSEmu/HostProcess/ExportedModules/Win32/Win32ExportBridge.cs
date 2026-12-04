@@ -639,12 +639,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = 0xFFFFFFFF;
                     return 0;
                 },
+                // Halting would look like a normal return to the host (module still enabled, EAX taken as a result):
+                // treat it as the crash it is, so Execute32 reports it, disables the module and unwinds nested calls
                 "TerminateProcess" => regs =>
-                {
-                    regs.Halt = true;
-                    regs.EAX = 1;
-                    return 8;
-                },
+                    throw new InvalidOperationException(
+                        $"Module called TerminateProcess(exit code {_memory.GetDWord32(regs.ESP + 8u)})"),
                 "GetACP" => regs =>
                 {
                     regs.EAX = 437;
@@ -730,12 +729,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = 1; // ExceptionContinueSearch
                     return 0;
                 },
-                "_purecall" => regs =>
-                {
-                    _logger.Error($"({_module.ModuleIdentifier}) Pure virtual function call");
-                    regs.Halt = true;
-                    return 0;
-                },
+                "_purecall" => _ => throw new InvalidOperationException("Pure virtual function call (_purecall)"),
                 //Returning 0 from an unknown function (an exception throw, fopen, a pointer return) lets the module run on
                 //in a corrupt state, so fail at the call, as KERNEL32 does
                 _ => _ => throw new NotImplementedException($"Unimplemented 32-bit CRT/VCRUNTIME import: {name}")
@@ -979,9 +973,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                         if (fn == 0)
                             continue;
 
+                        // A crashing initializer throws NestedExecutionCrashedException out of here, ending startup
                         _module.Execute(FarPtr.FromUInt32(fn), ushort.MaxValue, true, true);
-                        if (StopAfterCrashedInitializer(regs))
-                            break;
                     }
                     return 0;
                 },
@@ -996,11 +989,6 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                         if (fn != 0)
                         {
                             var r = _module.Execute(FarPtr.FromUInt32(fn), ushort.MaxValue, true, true);
-                            if (StopAfterCrashedInitializer(regs))
-                            {
-                                ret = 1;
-                                break;
-                            }
                             if (r.EAX != 0)
                             {
                                 ret = r.EAX;
@@ -1052,20 +1040,6 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         // =========================================================================
         // CRT Helpers
         // =========================================================================
-
-        /// <summary>
-        ///     After a static initializer called through _initterm/_initterm_e crashes, Execute32 has already disabled the
-        ///     module and saved a crash report: stop running initializers against half-initialized state and halt the
-        ///     calling CRT startup code. Returns true when that happened.
-        /// </summary>
-        private bool StopAfterCrashedInitializer(ICpuRegisters regs)
-        {
-            if (_module?.ModuleConfig?.ModuleEnabled != false)
-                return false;
-
-            regs.Halt = true;
-            return true;
-        }
 
         /// <summary>
         ///     Load address of one of the module's PE32 DLLs by name (case-insensitive, any path and with or without the
