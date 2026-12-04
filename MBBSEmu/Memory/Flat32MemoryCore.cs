@@ -663,13 +663,19 @@ namespace MBBSEmu.Memory
             _decoder.IP = eip;
             _decoder.Decode(out var instruction);
 
-            // Don't cache an invalid decode or one that ran off mapped memory; it'll be retried next time
+            // Don't cache an invalid decode or one that ran off mapped memory; also clear any stale entry (e.g. via Recompile)
             if (instruction.Length == 0 || instruction.IsInvalid || _decoder.LastError != DecoderError.None || _pages[eip >> 16] == null)
+            {
+                ClearCachedInstruction(eip);
                 return instruction;
+            }
 
             var lastByte = eip + (uint)instruction.Length - 1;
             if (lastByte < eip || _pages[lastByte >> 16] == null)
+            {
+                ClearCachedInstruction(eip);
                 return instruction;
+            }
 
             GetOrCreateCodeSubpage(eip)[eip & CODE_SUBPAGE_MASK] = instruction;
 
@@ -678,6 +684,14 @@ namespace MBBSEmu.Memory
                 GetOrCreateCodeSubpage(lastByte);
 
             return instruction;
+        }
+
+        private void ClearCachedInstruction(uint eip)
+        {
+            var subpages = _decodeCache[eip >> 16];
+            var entries = subpages?[(eip >> CODE_SUBPAGE_SHIFT) & (CODE_SUBPAGES_PER_PAGE - 1)];
+            if (entries != null)
+                entries[eip & CODE_SUBPAGE_MASK] = default;
         }
 
         private Instruction[] GetOrCreateCodeSubpage(uint address)
@@ -729,12 +743,11 @@ namespace MBBSEmu.Memory
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void InvalidateCodeSlow(uint address, int length)
         {
+            const uint SubpageMask = 0xFFFFFu;
             var first = address >> CODE_SUBPAGE_SHIFT;
             var last = (uint)(address + length - 1) >> CODE_SUBPAGE_SHIFT;
-            if (last < first)
-                last = 0xFFFFFFFFu >> CODE_SUBPAGE_SHIFT;
 
-            for (var subpage = first; ; subpage++)
+            for (var subpage = first; ; subpage = (subpage + 1) & SubpageMask)
             {
                 var subpages = _decodeCache[subpage >> 4];
                 if (subpages != null && subpages[subpage & 0xF] != null)
@@ -742,13 +755,11 @@ namespace MBBSEmu.Memory
                     subpages[subpage & 0xF] = null;
 
                     // Instructions starting in the last 14 bytes of the previous subpage may run into this one
-                    if (subpage > 0)
-                    {
-                        var prevSubpages = _decodeCache[(subpage - 1) >> 4];
-                        var prev = prevSubpages?[(subpage - 1) & 0xF];
-                        if (prev != null)
-                            Array.Clear(prev, CODE_SUBPAGE_SIZE - (MAX_INSTRUCTION_LENGTH - 1), MAX_INSTRUCTION_LENGTH - 1);
-                    }
+                    var prevSubpage = (subpage - 1) & SubpageMask;
+                    var prevSubpages = _decodeCache[prevSubpage >> 4];
+                    var prev = prevSubpages?[prevSubpage & 0xF];
+                    if (prev != null)
+                        Array.Clear(prev, CODE_SUBPAGE_SIZE - (MAX_INSTRUCTION_LENGTH - 1), MAX_INSTRUCTION_LENGTH - 1);
                 }
 
                 if (subpage == last)

@@ -53,5 +53,33 @@ namespace MBBSEmu.Tests.CPU
             mbbsEmuFlatMemoryCore.GetDWord32(DataBase).Should().Be(42u);
             mbbsEmuCpuCore32.Registers.ECX.Should().Be(40u);
         }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void Xadd_MemoryUsingSourceRegisterAsBase_DoesNotClobberAddress(bool useTick)
+        {
+            mbbsEmuFlatMemoryCore.SetDWord32(DataBase, 5);
+            var asm = new Assembler(32);
+            asm.mov(eax, DataBase);
+            asm.xadd(__dword_ptr[eax], eax);
+            Execute(asm, useTick);
+
+            mbbsEmuFlatMemoryCore.GetDWord32(DataBase).Should().Be(DataBase + 5);
+            mbbsEmuCpuCore32.Registers.EAX.Should().Be(5u);
+        }
+
+        [Fact]
+        public void Xchg_MemoryUsingSourceRegisterAsBase_DoesNotClobberAddress()
+        {
+            mbbsEmuFlatMemoryCore.SetDWord32(DataBase, 0x12345678u);
+            var asm = new Assembler(32);
+            asm.mov(eax, DataBase);
+            asm.xchg(__dword_ptr[eax], eax);
+            Execute(asm, useTick: true);
+
+            mbbsEmuFlatMemoryCore.GetDWord32(DataBase).Should().Be(DataBase);
+            mbbsEmuCpuCore32.Registers.EAX.Should().Be(0x12345678u);
+        }
     }
 }

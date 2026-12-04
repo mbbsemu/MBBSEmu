@@ -267,9 +267,12 @@ namespace MBBSEmu.Disassembler
             var addressOfNamesRva = BitConverter.ToUInt32(FileContent, off + 32);
             var addressOfNameOrdinalsRva = BitConverter.ToUInt32(FileContent, off + 36);
 
+            if (addressOfFunctionsRva == 0)
+                return;
+
             var funcOff = RvaToFileOffset(addressOfFunctionsRva);
-            var namesOff = RvaToFileOffset(addressOfNamesRva);
-            var ordsOff = RvaToFileOffset(addressOfNameOrdinalsRva);
+            var namesOff = addressOfNamesRva != 0 ? RvaToFileOffset(addressOfNamesRva) : -1;
+            var ordsOff = addressOfNameOrdinalsRva != 0 ? RvaToFileOffset(addressOfNameOrdinalsRva) : -1;
 
             if (funcOff < 0)
                 return;
@@ -355,7 +358,13 @@ namespace MBBSEmu.Disassembler
                 if (originalFirstThunk == 0 && nameRva == 0 && firstThunk == 0)
                     break;
 
-                var dllName = ReadCStringAtRva(nameRva);
+                if (firstThunk == 0)
+                {
+                    off += 20;
+                    continue;
+                }
+
+                var dllName = nameRva != 0 ? ReadCStringAtRva(nameRva) : string.Empty;
                 var module = new PEImportModule { DllName = dllName };
 
                 var lookupRva = originalFirstThunk != 0 ? originalFirstThunk : firstThunk;
@@ -369,7 +378,10 @@ namespace MBBSEmu.Disassembler
                         if (thunkData == 0)
                             break;
 
-                        var iatRva = firstThunk + idx * 4;
+                        var iatRvaLong = (ulong)firstThunk + (ulong)idx * 4;
+                        if (iatRvaLong + 4 > SizeOfImage)
+                            break;
+                        var iatRva = (uint)iatRvaLong;
                         if ((thunkData & 0x80000000u) != 0)
                         {
                             module.Entries.Add(new PEImportEntry
@@ -381,7 +393,7 @@ namespace MBBSEmu.Disassembler
                         }
                         else
                         {
-                            var funcName = ReadCStringAtRva(thunkData + 2);
+                            var funcName = thunkData <= uint.MaxValue - 2 ? ReadCStringAtRva(thunkData + 2) : string.Empty;
                             module.Entries.Add(new PEImportEntry
                             {
                                 IatRva = iatRva,
@@ -431,9 +443,13 @@ namespace MBBSEmu.Disassembler
                     if (type == IMAGE_REL_BASED_ABSOLUTE)
                         continue;
 
+                    var rvaLong = (ulong)pageRva + offset;
+                    if (rvaLong > uint.MaxValue)
+                        throw new InvalidDataException($"PE32 base relocation RVA overflow (page 0x{pageRva:X8} + 0x{offset:X3})");
+
                     BaseRelocations.Add(new PEBaseRelocation
                     {
-                        Rva = pageRva + offset,
+                        Rva = (uint)rvaLong,
                         Type = type
                     });
                 }

@@ -947,11 +947,13 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "__stdio_common_vsscanf" => regs =>
                 {
                     // (uint64 options, const char *buf, size_t count, const char *fmt, _locale_t loc, va_list args)
+                    var options = _memory.GetQWord32(regs.ESP + 4u);
                     var buf = _memory.GetDWord32(regs.ESP + 12u);
                     var count = _memory.GetDWord32(regs.ESP + 16u);
                     var fmt = _memory.GetDWord32(regs.ESP + 20u);
                     var vaList = _memory.GetDWord32(regs.ESP + 28u);
-                    regs.EAX = unchecked((uint)DoVsscanf(buf, count, fmt, vaList));
+                    var secure = (options & CRT_SCANF_SECURECRT) != 0;
+                    regs.EAX = unchecked((uint)DoVsscanf(buf, count, fmt, vaList, secure));
                     return 0;
                 },
                 "sprintf" => regs =>
@@ -978,11 +980,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, regs.ESP + 16u, mode));
                     return 0;
                 },
-                "sscanf" => regs =>
+                "sscanf" or "sscanf_s" => regs =>
                 {
                     var buf = _memory.GetDWord32(regs.ESP + 4u);
                     var fmt = _memory.GetDWord32(regs.ESP + 8u);
-                    regs.EAX = unchecked((uint)DoVsscanf(buf, uint.MaxValue, fmt, regs.ESP + 12u));
+                    regs.EAX = unchecked((uint)DoVsscanf(buf, uint.MaxValue, fmt, regs.ESP + 12u, secure: name == "sscanf_s"));
                     return 0;
                 },
 
@@ -1187,6 +1189,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         private const ulong CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR = 1UL << 1;
 
         /// <summary>
+        ///     _CRT_INTERNAL_SCANF_SECURECRT in the UCRT __stdio_common_vsscanf options argument (sscanf_s / vsscanf_s)
+        /// </summary>
+        private const ulong CRT_SCANF_SECURECRT = 1UL << 0;
+
+        /// <summary>
         ///     How a counted sprintf handles output that doesn't fit in count bytes (with its terminator)
         /// </summary>
         private enum SprintfMode
@@ -1256,7 +1263,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
         }
 
-        private int DoVsscanf(uint bufAddr, uint count, uint fmtAddr, uint vaListAddr)
+        private int DoVsscanf(uint bufAddr, uint count, uint fmtAddr, uint vaListAddr, bool secure = false)
         {
             if (bufAddr == 0 || fmtAddr == 0) return -1;
 
@@ -1289,7 +1296,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
                 if (fmt[fi] != '%')
                 {
-                    if (bi >= input.Length || input[bi] != fmt[fi])
+                    if (bi >= input.Length)
+                        return assigned == 0 ? -1 : assigned;
+                    if (input[bi] != fmt[fi])
                         break;
                     bi++;
                     fi++;
@@ -1382,6 +1391,18 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         var outPtr = _memory.GetDWord32(vaCur);
                         vaCur += 4;
+                        uint bufSize = uint.MaxValue;
+                        if (secure)
+                        {
+                            bufSize = _memory.GetDWord32(vaCur);
+                            vaCur += 4;
+                        }
+                        if (outPtr == 0) return -1;
+                        if ((uint)take > bufSize)
+                        {
+                            if (bufSize > 0) _memory.SetByte32(outPtr, 0);
+                            break;
+                        }
                         for (var k = 0; k < take; k++)
                             _memory.SetByte32(outPtr + (uint)k, (byte)input[bi + k]);
                         assigned++;
@@ -1422,6 +1443,18 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         var outPtr = _memory.GetDWord32(vaCur);
                         vaCur += 4;
+                        uint bufSize = uint.MaxValue;
+                        if (secure)
+                        {
+                            bufSize = _memory.GetDWord32(vaCur);
+                            vaCur += 4;
+                        }
+                        if (outPtr == 0) return -1;
+                        if ((uint)(bi - start) >= bufSize)
+                        {
+                            if (bufSize > 0) _memory.SetByte32(outPtr, 0);
+                            break;
+                        }
                         uint k = 0;
                         for (var q = start; q < bi; q++, k++)
                             _memory.SetByte32(outPtr + k, (byte)input[q]);
@@ -1435,7 +1468,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 while (bi < input.Length && IsAsciiSpace(input[bi])) bi++;
                 if (bi >= input.Length) return assigned == 0 ? -1 : assigned;
 
-                if (spec is 'f' or 'e' or 'g' or 'E' or 'G' or 'a' or 'A')
+                if (spec is 'f' or 'F' or 'e' or 'E' or 'g' or 'G' or 'a' or 'A')
                 {
                     var maxEnd = width > 0 ? Math.Min(input.Length, bi + width) : input.Length;
                     var end = ScanFloatToken(input, bi, maxEnd);
@@ -1473,6 +1506,18 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         var outPtr = _memory.GetDWord32(vaCur);
                         vaCur += 4;
+                        uint bufSize = uint.MaxValue;
+                        if (secure)
+                        {
+                            bufSize = _memory.GetDWord32(vaCur);
+                            vaCur += 4;
+                        }
+                        if (outPtr == 0) return -1;
+                        if ((uint)(bi - start) >= bufSize)
+                        {
+                            if (bufSize > 0) _memory.SetByte32(outPtr, 0);
+                            break;
+                        }
                         uint k = 0;
                         for (var p = start; p < bi; p++, k++)
                             _memory.SetByte32(outPtr + k, (byte)input[p]);
@@ -1638,38 +1683,75 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
             i += 2; // skip "0x"
 
-            double value = 0.0;
+            // Accumulate up to 15 significant hex digits (57..60 bits > 53-bit double significand) + sticky bit
+            ulong mantissa = 0;
+            var sigDigits = 0;
+            long binExp = 0;
+            var inFrac = false;
             while (i < text.Length)
             {
+                if (text[i] == '.' && !inFrac)
+                {
+                    inFrac = true;
+                    i++;
+                    continue;
+                }
+
                 var d = HexDigitValue(text[i]);
                 if (d < 0) break;
-                value = value * 16.0 + d;
                 i++;
-            }
 
-            var fracBits = 0;
-            if (i < text.Length && text[i] == '.')
-            {
-                i++;
-                while (i < text.Length)
+                if (sigDigits == 0)
                 {
-                    var d = HexDigitValue(text[i]);
-                    if (d < 0) break;
-                    value = value * 16.0 + d;
-                    fracBits += 4;
-                    i++;
+                    if (d == 0)
+                    {
+                        if (inFrac && binExp > -1_000_000_000L) binExp -= 4;
+                        continue;
+                    }
+
+                    mantissa = (ulong)d;
+                    sigDigits = 1;
+                    if (inFrac) binExp -= 4;
+                }
+                else if (sigDigits < 15)
+                {
+                    mantissa = (mantissa << 4) | (uint)d;
+                    sigDigits++;
+                    if (inFrac) binExp -= 4;
+                }
+                else
+                {
+                    if (d != 0) mantissa |= 1UL;
+                    if (!inFrac && binExp < 1_000_000_000L) binExp += 4;
                 }
             }
 
-            var binExp = -fracBits;
+            if (mantissa == 0)
+                return negative ? -0.0 : 0.0;
+
             if (i < text.Length && (text[i] == 'p' || text[i] == 'P'))
             {
                 i++;
-                if (int.TryParse(text.AsSpan(i), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsedExp))
-                    binExp += parsedExp;
+                var expNeg = false;
+                if (i < text.Length && (text[i] == '+' || text[i] == '-'))
+                {
+                    expNeg = text[i] == '-';
+                    i++;
+                }
+
+                long expMag = 0;
+                const long MaxExpMag = 1_000_000_000L;
+                while (i < text.Length && IsAsciiDigit(text[i]))
+                {
+                    if (expMag < MaxExpMag)
+                        expMag = expMag * 10 + (text[i] - '0');
+                    i++;
+                }
+
+                binExp += expNeg ? -expMag : expMag;
             }
 
-            var result = Math.ScaleB(value, binExp);
+            var result = Math.ScaleB((double)mantissa, (int)Math.Clamp(binExp, -4096L, 4096L));
             return negative ? -result : result;
         }
 

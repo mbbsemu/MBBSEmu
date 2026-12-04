@@ -996,6 +996,29 @@ namespace MBBSEmu.CPU
 
         private void Op_Xchg()
         {
+            var memOp = _ins.Op0Kind == OpKind.Memory ? 0 : (_ins.Op1Kind == OpKind.Memory ? 1 : -1);
+            if (memOp >= 0)
+            {
+                var regOp = memOp ^ 1;
+                var addr = GetEffectiveAddress();
+                switch (GetOpSize(0))
+                {
+                    case 1:
+                        var m1 = _memory.GetByte32(addr); var r1 = ReadOp8(regOp);
+                        _memory.SetByte32(addr, r1); WriteOp8(regOp, m1);
+                        break;
+                    case 2:
+                        var m2 = _memory.GetWord32(addr); var r2 = ReadOp16(regOp);
+                        _memory.SetWord32(addr, r2); WriteOp16(regOp, m2);
+                        break;
+                    case 4:
+                        var m4 = _memory.GetDWord32(addr); var r4 = ReadOp32(regOp);
+                        _memory.SetDWord32(addr, r4); WriteOp32(regOp, m4);
+                        break;
+                }
+                return;
+            }
+
             switch (GetOpSize(0))
             {
                 case 1:
@@ -1059,6 +1082,27 @@ namespace MBBSEmu.CPU
 
         private void Op_Xadd()
         {
+            if (_ins.Op0Kind == OpKind.Memory)
+            {
+                var addr = GetEffectiveAddress();
+                switch (GetOpSize(0))
+                {
+                    case 1:
+                        var d1 = _memory.GetByte32(addr); var s1 = ReadOp8(1);
+                        var r1 = ExecAlu8(0, d1, s1); _memory.SetByte32(addr, r1); WriteOp8(1, d1);
+                        break;
+                    case 2:
+                        var d2 = _memory.GetWord32(addr); var s2 = ReadOp16(1);
+                        var r2 = ExecAlu16(0, d2, s2); _memory.SetWord32(addr, r2); WriteOp16(1, d2);
+                        break;
+                    case 4:
+                        var d4 = _memory.GetDWord32(addr); var s4 = ReadOp32(1);
+                        var r4 = ExecAlu32(0, d4, s4); _memory.SetDWord32(addr, r4); WriteOp32(1, d4);
+                        break;
+                }
+                return;
+            }
+
             switch (GetOpSize(0))
             {
                 case 1:

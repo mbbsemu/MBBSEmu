@@ -249,5 +249,38 @@ namespace MBBSEmu.Tests.Memory
             first.Rva.Should().Be(0u);
             first.Forwarder.Should().NotBeNull();
         }
+
+        [Fact]
+        public void PEFile_BaseRelocationWrapping32Bit_ThrowsInvalidDataException()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var good = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var relocOff = good.RvaToFileOffset(good.DataDirectories[5].VirtualAddress);
+            relocOff.Should().BeGreaterOrEqualTo(0);
+
+            // pageRva = 0xFFFFF800, blockSize = 10, entry = HIGHLOW(3) | 0x800 => 0xFFFFF800 + 0x800 overflows 32-bit to 0
+            BitConverter.GetBytes(0xFFFFF800u).CopyTo(bytes, relocOff);
+            BitConverter.GetBytes(10u).CopyTo(bytes, relocOff + 4);
+            BitConverter.GetBytes((ushort)0x3800).CopyTo(bytes, relocOff + 8);
+
+            Action parse = () => _ = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            parse.Should().Throw<System.IO.InvalidDataException>();
+        }
+
+        [Fact]
+        public void PEFile_ZeroFirstThunkImportDescriptor_IsSkippedInsteadOfReadingHeader()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var good = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            var impOff = good.RvaToFileOffset(good.DataDirectories[1].VirtualAddress);
+            impOff.Should().BeGreaterOrEqualTo(0);
+
+            // Zero out OriginalFirstThunk and FirstThunk of first descriptor while keeping NameRva non-zero
+            BitConverter.GetBytes(0u).CopyTo(bytes, impOff);
+            BitConverter.GetBytes(0u).CopyTo(bytes, impOff + 16);
+
+            var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
+            pe.Imports.SelectMany(m => m.Entries).Should().NotContain(e => e.IatRva == 0u);
+        }
     }
 }

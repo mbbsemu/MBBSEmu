@@ -179,5 +179,36 @@ namespace MBBSEmu.Tests.Memory
             valid.Mnemonic.Should().Be(Mnemonic.Mov);
             valid.Immediate32.Should().Be(0x12345678u);
         }
+
+        [Fact]
+        public void Recompile_WhenBytesBecomeInvalid_ClearsStaleCachedEntry()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetByte32(CodeBase, 0x90); // NOP
+            _memory.GetInstruction(0x1000, 0x1000).Mnemonic.Should().Be(Mnemonic.Nop);
+
+            // Mutate via direct page span (bypassing SetByte32 invalidation) to an invalid 32-bit encoding
+            var span = _memory.VirtualToPhysical(0x1000, 0x1000);
+            span[0] = 0xFE;
+            span[1] = 0xF8;
+
+            _memory.Recompile(0x1000, 0x1000).IsInvalid.Should().BeTrue();
+            _memory.GetInstruction(0x1000, 0x1000).IsInvalid.Should().BeTrue("Recompile must evict stale cached NOP");
+        }
+
+        [Fact]
+        public void WriteWrapping4GB_InvalidatesLowPageDecodeCache()
+        {
+            _memory.EnsurePage(0x0000);
+            _memory.EnsurePage(0xFFFF);
+            _memory.SetBytes32(0x00000000, Assemble(a => { a.mov(eax, 1); }, 0));
+            _memory.GetInstruction32(0x00000000).Immediate32.Should().Be(1u);
+
+            var data = new byte[0x2000];
+            Assemble(a => { a.mov(eax, 2); }, 0).CopyTo(data, 0x1000);
+            _memory.SetBytes32(0xFFFFF000u, data);
+
+            _memory.GetInstruction32(0x00000000).Immediate32.Should().Be(2u);
+        }
     }
 }

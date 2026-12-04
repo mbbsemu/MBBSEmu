@@ -351,5 +351,68 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("IsProcessorFeaturePresent", true, 3).Should().Be(0u, "MMX is not implemented");
             Call("IsProcessorFeaturePresent", true, 2).Should().Be(1u, "CMPXCHG8B is implemented");
         }
+
+        [Fact]
+        public void SscanfS_SecureMode_ConsumesBufferSizeAndEnforcesBounds()
+        {
+            var word = ScanBuffer(16);
+            var ch = ScanBuffer(4);
+            var scan = ScanBuffer(16);
+            var num = ScanBuffer(4);
+
+            // Via __stdio_common_vsscanf with _CRT_INTERNAL_SCANF_SECURECRT (options = 1)
+            var vaList = _memory.Malloc(28).ToUInt32();
+            _memory.SetDWord32(vaList + 0, word);
+            _memory.SetDWord32(vaList + 4, 16);
+            _memory.SetDWord32(vaList + 8, ch);
+            _memory.SetDWord32(vaList + 12, 1);
+            _memory.SetDWord32(vaList + 16, scan);
+            _memory.SetDWord32(vaList + 20, 16);
+            _memory.SetDWord32(vaList + 24, num);
+
+            Call("__stdio_common_vsscanf", false, 1, 0, CString("hello Xabc 99"), 0xFFFFFFFFu, CString("%s %c%[a-z] %d"), 0, vaList)
+                .Should().Be(4u);
+            Encoding.ASCII.GetString(_memory.GetString32(word, stripNull: true)).Should().Be("hello");
+            _memory.GetByte32(ch).Should().Be((byte)'X');
+            Encoding.ASCII.GetString(_memory.GetString32(scan, stripNull: true)).Should().Be("abc");
+            _memory.GetDWord32(num).Should().Be(99u);
+
+            // Buffer too small (needs 6 bytes for "hello" + NUL, given 4): zeroes buffer and stops
+            _memory.FillBytes32(word, 16, 0xAA);
+            Call("sscanf_s", false, CString("hello 123"), CString("%s %d"), word, 4u, num).Should().Be(0u);
+            _memory.GetByte32(word).Should().Be(0);
+        }
+
+        [Fact]
+        public void Sscanf_UppercaseF_And_LiteralInputExhaustion()
+        {
+            var d = ScanBuffer(8);
+            Call("sscanf", false, CString("2.5"), CString("%lF"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(2.5);
+
+            var x = ScanBuffer(4);
+            Call("sscanf", false, CString(""), CString("x=%d"), x).Should().Be(0xFFFFFFFFu);
+            Call("sscanf", false, CString("a"), CString("ab%d"), x).Should().Be(0xFFFFFFFFu);
+            Call("sscanf", false, CString("ax"), CString("ab%d"), x).Should().Be(0u, "matching failure returns 0, not EOF");
+        }
+
+        [Fact]
+        public void Sscanf_HexFloat_ExtremeExponentsAndLongMantissa()
+        {
+            var d = ScanBuffer(8);
+            Call("sscanf", false, CString("0x1p999999999999"), CString("%lf"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(double.PositiveInfinity);
+
+            Call("sscanf", false, CString("0x1p-999999999999"), CString("%lf"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(0.0);
+
+            var longOne = "0x1." + new string('0', 300) + "p0";
+            Call("sscanf", false, CString(longOne), CString("%lf"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(1.0);
+
+            var longSmall = "0x0." + new string('0', 256) + "1p1024";
+            Call("sscanf", false, CString(longSmall), CString("%lf"), d).Should().Be(1u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(0.0625);
+        }
     }
 }
