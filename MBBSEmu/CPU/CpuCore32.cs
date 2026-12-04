@@ -13,7 +13,7 @@ namespace MBBSEmu.CPU
     ///     Emulated 32-bit x86 (i386 + x87 + SSE2) protected-mode flat-memory CPU core
     ///     for running 32-bit Windows PE32 Worldgroup/MajorBBS modules.
     /// </summary>
-    public class CpuCore32 : CpuRegisters, ICpuCore, IDisposable
+    public partial class CpuCore32 : CpuRegisters, ICpuCore, IDisposable
     {
         public delegate int InvokeExternalFunction32Delegate(uint thunkAddress);
 
@@ -63,6 +63,7 @@ namespace MBBSEmu.CPU
         {
             _memory = memoryCore as Flat32MemoryCore
                 ?? throw new ArgumentException("CpuCore32 requires Flat32MemoryCore", nameof(memoryCore));
+            InitializeFastPath();
 
             if (interruptHandlers != null)
             {
@@ -128,16 +129,6 @@ namespace MBBSEmu.CPU
         }
 
         public void Run() => Run(long.MaxValue);
-
-        public void Run(long maxInstructions)
-        {
-            long executed = 0;
-            while (!Registers.Halt && executed < maxInstructions)
-            {
-                Tick();
-                executed++;
-            }
-        }
 
         public void Tick()
         {
@@ -1336,9 +1327,7 @@ namespace MBBSEmu.CPU
                 }
                 else
                 {
-                    var r4 = (long)(int)ReadOp32(0) * (int)ReadOp32(1);
-                    WriteOp32(0, (uint)r4);
-                    Registers.CarryFlag = Registers.OverflowFlag = r4 != (int)r4;
+                    WriteOp32(0, ExecImul32((int)ReadOp32(0), (int)ReadOp32(1)));
                 }
             }
             else // 3-operand IMUL r, r/m, imm
@@ -1351,9 +1340,7 @@ namespace MBBSEmu.CPU
                 }
                 else
                 {
-                    var r4 = (long)(int)ReadOp32(1) * (int)ReadOp32(2);
-                    WriteOp32(0, (uint)r4);
-                    Registers.CarryFlag = Registers.OverflowFlag = r4 != (int)r4;
+                    WriteOp32(0, ExecImul32((int)ReadOp32(1), (int)ReadOp32(2)));
                 }
             }
         }
@@ -1426,60 +1413,7 @@ namespace MBBSEmu.CPU
             var size = GetOpSize(0);
             if (size == 1)
             {
-                byte v = ReadOp8(0), r = v;
-                switch (subOp)
-                {
-                    case 0: // ROL
-                        var rc = count & 7;
-                        r = rc == 0 ? v : (byte)((v << rc) | (v >> (8 - rc)));
-                        Registers.CarryFlag = (r & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = ((r >> 7) ^ (r & 1)) != 0;
-                        break;
-                    case 1: // ROR
-                        var rrc = count & 7;
-                        r = rrc == 0 ? v : (byte)((v >> rrc) | (v << (8 - rrc)));
-                        Registers.CarryFlag = (r & 0x80) != 0;
-                        if (count == 1) Registers.OverflowFlag = (((r >> 7) ^ (r >> 6)) & 1) != 0;
-                        break;
-                    case 2: // RCL
-                        for (var i = 0; i < count % 9; i++)
-                        {
-                            var msb = (r & 0x80) != 0;
-                            r = (byte)((r << 1) | (Registers.CarryFlag ? 1 : 0));
-                            Registers.CarryFlag = msb;
-                        }
-                        if (count == 1) Registers.OverflowFlag = ((r & 0x80) != 0) ^ Registers.CarryFlag;
-                        break;
-                    case 3: // RCR
-                        for (var i = 0; i < count % 9; i++)
-                        {
-                            var lsb = (r & 1) != 0;
-                            r = (byte)((r >> 1) | (Registers.CarryFlag ? 0x80 : 0));
-                            Registers.CarryFlag = lsb;
-                        }
-                        if (count == 1) Registers.OverflowFlag = (((r >> 7) ^ (r >> 6)) & 1) != 0;
-                        break;
-                    case 4: // SHL
-                        r = count < 8 ? (byte)(v << count) : (byte)0;
-                        Registers.CarryFlag = count <= 8 && ((v >> (8 - count)) & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = ((r & 0x80) != 0) ^ Registers.CarryFlag;
-                        EvalSzp8(r);
-                        break;
-                    case 5: // SHR
-                        r = count < 8 ? (byte)(v >> count) : (byte)0;
-                        Registers.CarryFlag = count <= 8 && ((v >> (count - 1)) & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = (v & 0x80) != 0;
-                        EvalSzp8(r);
-                        break;
-                    case 7: // SAR
-                        sbyte sv = (sbyte)v;
-                        r = count < 8 ? (byte)(sv >> count) : (sv < 0 ? (byte)0xFF : (byte)0);
-                        Registers.CarryFlag = count < 8 ? ((sv >> (count - 1)) & 1) != 0 : sv < 0;
-                        if (count == 1) Registers.OverflowFlag = false;
-                        EvalSzp8(r);
-                        break;
-                }
-                WriteOp8(0, r);
+                WriteOp8(0, ExecShift8(subOp, ReadOp8(0), count));
             }
             else if (size == 2)
             {
@@ -1540,59 +1474,143 @@ namespace MBBSEmu.CPU
             }
             else
             {
-                uint v = ReadOp32(0), r = v;
-                switch (subOp)
-                {
-                    case 0:
-                        r = BitOperations.RotateLeft(v, count);
-                        Registers.CarryFlag = (r & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = ((r >> 31) ^ (r & 1)) != 0;
-                        break;
-                    case 1:
-                        r = BitOperations.RotateRight(v, count);
-                        Registers.CarryFlag = (r & 0x80000000u) != 0;
-                        if (count == 1) Registers.OverflowFlag = (((r >> 31) ^ (r >> 30)) & 1) != 0;
-                        break;
-                    case 2:
-                        for (var i = 0; i < count; i++)
-                        {
-                            var msb = (r & 0x80000000u) != 0;
-                            r = (r << 1) | (Registers.CarryFlag ? 1u : 0u);
-                            Registers.CarryFlag = msb;
-                        }
-                        if (count == 1) Registers.OverflowFlag = ((r & 0x80000000u) != 0) ^ Registers.CarryFlag;
-                        break;
-                    case 3:
-                        for (var i = 0; i < count; i++)
-                        {
-                            var lsb = (r & 1) != 0;
-                            r = (r >> 1) | (Registers.CarryFlag ? 0x80000000u : 0u);
-                            Registers.CarryFlag = lsb;
-                        }
-                        if (count == 1) Registers.OverflowFlag = (((r >> 31) ^ (r >> 30)) & 1) != 0;
-                        break;
-                    case 4:
-                        r = v << count;
-                        Registers.CarryFlag = ((v >> (32 - count)) & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = ((r & 0x80000000u) != 0) ^ Registers.CarryFlag;
-                        EvalSzp32(r);
-                        break;
-                    case 5:
-                        r = v >> count;
-                        Registers.CarryFlag = ((v >> (count - 1)) & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = (v & 0x80000000u) != 0;
-                        EvalSzp32(r);
-                        break;
-                    case 7:
-                        int sv = (int)v;
-                        r = (uint)(sv >> count);
-                        Registers.CarryFlag = ((sv >> (count - 1)) & 1) != 0;
-                        if (count == 1) Registers.OverflowFlag = false;
-                        EvalSzp32(r);
-                        break;
-                }
-                WriteOp32(0, r);
+                WriteOp32(0, ExecShift32(subOp, ReadOp32(0), count));
             }
+        }
+
+        /// <summary>
+        ///     8-bit ROL/ROR/RCL/RCR/SHL/SHR/SAR (subOp 0-5, 7) with flags; count is already masked to 5 bits and non-zero.
+        ///     Shared by the decoded (Tick) and raw-byte (ExecuteFast) paths so they cannot diverge.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private byte ExecShift8(int subOp, byte v, int count)
+        {
+            byte r = v;
+            switch (subOp)
+            {
+                case 0: // ROL
+                    var rc = count & 7;
+                    r = rc == 0 ? v : (byte)((v << rc) | (v >> (8 - rc)));
+                    Registers.CarryFlag = (r & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = ((r >> 7) ^ (r & 1)) != 0;
+                    break;
+                case 1: // ROR
+                    var rrc = count & 7;
+                    r = rrc == 0 ? v : (byte)((v >> rrc) | (v << (8 - rrc)));
+                    Registers.CarryFlag = (r & 0x80) != 0;
+                    if (count == 1) Registers.OverflowFlag = (((r >> 7) ^ (r >> 6)) & 1) != 0;
+                    break;
+                case 2: // RCL
+                    for (var i = 0; i < count % 9; i++)
+                    {
+                        var msb = (r & 0x80) != 0;
+                        r = (byte)((r << 1) | (Registers.CarryFlag ? 1 : 0));
+                        Registers.CarryFlag = msb;
+                    }
+                    if (count == 1) Registers.OverflowFlag = ((r & 0x80) != 0) ^ Registers.CarryFlag;
+                    break;
+                case 3: // RCR
+                    for (var i = 0; i < count % 9; i++)
+                    {
+                        var lsb = (r & 1) != 0;
+                        r = (byte)((r >> 1) | (Registers.CarryFlag ? 0x80 : 0));
+                        Registers.CarryFlag = lsb;
+                    }
+                    if (count == 1) Registers.OverflowFlag = (((r >> 7) ^ (r >> 6)) & 1) != 0;
+                    break;
+                case 4: // SHL
+                    r = count < 8 ? (byte)(v << count) : (byte)0;
+                    Registers.CarryFlag = count <= 8 && ((v >> (8 - count)) & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = ((r & 0x80) != 0) ^ Registers.CarryFlag;
+                    EvalSzp8(r);
+                    break;
+                case 5: // SHR
+                    r = count < 8 ? (byte)(v >> count) : (byte)0;
+                    Registers.CarryFlag = count <= 8 && ((v >> (count - 1)) & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = (v & 0x80) != 0;
+                    EvalSzp8(r);
+                    break;
+                case 7: // SAR
+                    sbyte sv = (sbyte)v;
+                    r = count < 8 ? (byte)(sv >> count) : (sv < 0 ? (byte)0xFF : (byte)0);
+                    Registers.CarryFlag = count < 8 ? ((sv >> (count - 1)) & 1) != 0 : sv < 0;
+                    if (count == 1) Registers.OverflowFlag = false;
+                    EvalSzp8(r);
+                    break;
+            }
+            return r;
+        }
+
+        /// <summary>
+        ///     32-bit ROL/ROR/RCL/RCR/SHL/SHR/SAR (subOp 0-5, 7) with flags; count is already masked to 5 bits and non-zero.
+        ///     Shared by the decoded (Tick) and raw-byte (ExecuteFast) paths so they cannot diverge.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private uint ExecShift32(int subOp, uint v, int count)
+        {
+            uint r = v;
+            switch (subOp)
+            {
+                case 0:
+                    r = BitOperations.RotateLeft(v, count);
+                    Registers.CarryFlag = (r & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = ((r >> 31) ^ (r & 1)) != 0;
+                    break;
+                case 1:
+                    r = BitOperations.RotateRight(v, count);
+                    Registers.CarryFlag = (r & 0x80000000u) != 0;
+                    if (count == 1) Registers.OverflowFlag = (((r >> 31) ^ (r >> 30)) & 1) != 0;
+                    break;
+                case 2:
+                    for (var i = 0; i < count; i++)
+                    {
+                        var msb = (r & 0x80000000u) != 0;
+                        r = (r << 1) | (Registers.CarryFlag ? 1u : 0u);
+                        Registers.CarryFlag = msb;
+                    }
+                    if (count == 1) Registers.OverflowFlag = ((r & 0x80000000u) != 0) ^ Registers.CarryFlag;
+                    break;
+                case 3:
+                    for (var i = 0; i < count; i++)
+                    {
+                        var lsb = (r & 1) != 0;
+                        r = (r >> 1) | (Registers.CarryFlag ? 0x80000000u : 0u);
+                        Registers.CarryFlag = lsb;
+                    }
+                    if (count == 1) Registers.OverflowFlag = (((r >> 31) ^ (r >> 30)) & 1) != 0;
+                    break;
+                case 4:
+                    r = v << count;
+                    Registers.CarryFlag = ((v >> (32 - count)) & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = ((r & 0x80000000u) != 0) ^ Registers.CarryFlag;
+                    EvalSzp32(r);
+                    break;
+                case 5:
+                    r = v >> count;
+                    Registers.CarryFlag = ((v >> (count - 1)) & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = (v & 0x80000000u) != 0;
+                    EvalSzp32(r);
+                    break;
+                case 7:
+                    int sv = (int)v;
+                    r = (uint)(sv >> count);
+                    Registers.CarryFlag = ((sv >> (count - 1)) & 1) != 0;
+                    if (count == 1) Registers.OverflowFlag = false;
+                    EvalSzp32(r);
+                    break;
+            }
+            return r;
+        }
+
+        /// <summary>
+        ///     Two/three-operand 32-bit IMUL: returns the low 32 bits and sets CF = OF = (result doesn't fit in 32 bits)
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private uint ExecImul32(int a, int b)
+        {
+            var r = (long)a * b;
+            Registers.CarryFlag = Registers.OverflowFlag = r != (int)r;
+            return (uint)r;
         }
 
         private void Op_Shld()

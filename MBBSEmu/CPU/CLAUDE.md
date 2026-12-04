@@ -352,6 +352,16 @@ The `-P` suffix variants (FADDP, FMULP, etc.) pop the stack after operation. `FC
 
 `Op_In()` and `Op_Out()` dispatch to `_ioPortHandlers[port].In(channel)` / `.Out(channel, byte)`. The PIT (Programmable Interval Timer) is the primary I/O device registered on ports 0x40-0x43.
 
+## CpuCore32 — 32-bit PE32 Core
+
+`CpuCore32.cs` / `CpuCore32.Fast.cs` run 32-bit Windows PE32 modules on `Flat32MemoryCore` (one flat 4GB space, 64KB pages; imports are virtual thunk addresses in `0xFE000000..0xFEFFFFFF`, handled at the top of `Tick()`). Same dual-path design as the 16-bit core:
+
+- **`Tick()`** — one Iced-decoded instruction, dispatched on `Mnemonic`. `Flat32MemoryCore.GetInstruction32` caches decoded instructions per 4KB code subpage; every write path invalidates the subpages it touches, so self-modifying code stays correct.
+- **`Run(n)` → `ExecuteFast()`** — decodes the hot integer opcodes straight from the code page with GPRs in a local `uint*` array (x86 encoding order: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI). Anything it doesn't handle (prefixes, x87/SSE, string ops, MUL/DIV, within 15 bytes of a page end, thunk/unmapped EIP) stops the loop with state written back, and `Run` executes that instruction with `Tick()`. `FastFirstByte` gates entry so runs of fallback-only instructions skip the register load/store.
+- **Invariants:** flag/result logic is shared (`ExecAlu8/16/32`, `ExecShift8/32`, `ExecImul32`, `EvalSzp*`), never duplicated; a fast-path case must not change state before it's certain to complete (bail with `goto Done` first); EIP is only advanced after the instruction succeeds, so faults leave EIP on the faulting instruction.
+- **Tests:** `Cpu32_FastPath_Tests` runs random programs in lockstep through `Run(1)` and `Tick()` and compares full state after every instruction. When adding an opcode to `ExecuteFast`, add it to that generator (and `FastFirstByte`).
+- **Bulk REP:** forward `REP MOVS`/`STOS` use `Flat32MemoryCore.CopyBytes32`/`FillPattern32` unless the destination starts inside the source run.
+
 ## Relationship to Other Components
 
 - **Memory** (`IMemoryCore`): Passed to `Reset()`. Every `GetOperandValue*()` and `WriteToDestination()` reads/writes through it. `GetInstruction()` fetches decoded Iced instructions.
