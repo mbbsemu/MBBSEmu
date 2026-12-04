@@ -34,7 +34,7 @@ namespace MBBSEmu.Tests.Memory
         public void Struct32_PointerFields_AreFlat()
         {
             var user = new User32();
-            BitConverter.GetBytes(0x1000FFF8u).CopyTo(user.Data, 0x48);
+            BitConverter.GetBytes(0x1000FFF8u).CopyTo(user.Data, 0x44); // cltptr offset in MAJORBBS.H
             (user.Clsptr + 0x10).ToUInt32().Should().Be(0x10010008u);
 
             var fsd = new FsdscbStruct(new byte[FsdscbStruct.GetSize(true)], true);

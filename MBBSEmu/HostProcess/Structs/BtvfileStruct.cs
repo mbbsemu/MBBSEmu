@@ -72,8 +72,19 @@ namespace MBBSEmu.HostProcess.Structs
         private int KeyOffset => Is32Bit ? 136 : 134;
         private int DataOffset => Is32Bit ? 140 : 138;
         private int LastKnOffset => Is32Bit ? 144 : 142;
-        // 32-bit: int lastkn is 4 bytes like int reclen, so keylns[24] (shorts) is at 148 and ends exactly at Size32
-        private int KeyLenOffset => Is32Bit ? 148 : 144;
+        // MajorBBS v10 SDK (DFAAPI.H, #elif defined(GCWINNT)):
+        //   +0x00 (  0): LONG posblk[32]               (128B)
+        //   +0x80 (128): CHAR *filnam                  (4B)
+        //   +0x84 (132): USHORT reclen                 (2B) + 2B pad
+        //   +0x88 (136): CHAR *key                     (4B)
+        //   +0x8C (140): CHAR *data                    (4B)
+        //   +0x90 (144): SHORT lastkn                  (2B)
+        //   +0x92 (146): USHORT keylns[24]             (48B) + 2B pad at 194
+        //   +0xC4 (196): struct flddef *flddefList[24] (96B)
+        //   +0x124(292): USHORT unpackKeySiz[24]       (48B)
+        //   Total sizeof(struct dfablk) = 340 (0x154)
+        private int KeyLenOffset => Is32Bit ? 146 : 144;
+        private const int UnpackKeySizeOffset32 = 292;
 
         /// <summary>
         ///     key for searching, etc.
@@ -100,18 +111,12 @@ namespace MBBSEmu.HostProcess.Structs
         }
 
         /// <summary>
-        ///     last key used
+        ///     last key used (SHORT in both 16-bit BTVSTF.H and 32-bit DFAAPI.H)
         /// </summary>
         public ushort lastkn
         {
             get => BitConverter.ToUInt16(Data, LastKnOffset);
-            set
-            {
-                if (Is32Bit)
-                    Array.Copy(BitConverter.GetBytes((int)value), 0, Data, LastKnOffset, 4);
-                else
-                    Array.Copy(BitConverter.GetBytes(value), 0, Data, LastKnOffset, 2);
-            }
+            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, LastKnOffset, 2);
         }
 
         public void SetKeyLength(ushort key, ushort keyLength)
@@ -120,12 +125,14 @@ namespace MBBSEmu.HostProcess.Structs
                 throw new ArgumentException($"Max keys is {MAX_KEYS} but asked to set {key}.");
 
             Array.Copy(BitConverter.GetBytes(keyLength), 0, Data, KeyLenOffset + 2 * key, 2);
+            if (Is32Bit)
+                Array.Copy(BitConverter.GetBytes(keyLength), 0, Data, UnpackKeySizeOffset32 + 2 * key, 2);
         }
 
         public readonly byte[] Data;
 
         public const ushort Size = 192;
-        public const ushort Size32 = 196;
+        public const ushort Size32 = 340;
 
         public static ushort GetSize(bool is32Bit) => is32Bit ? Size32 : Size;
 

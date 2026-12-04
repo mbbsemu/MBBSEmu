@@ -388,7 +388,8 @@ namespace MBBSEmu.HostProcess.HostRoutines
             fsdscbStruct.numtpl = (ushort)fsdStatus.Fields.Count;
             fsdscbStruct.state = (byte)EnumFsdStateCodes.FSDAEN;
             fsdscbStruct.newans = answerPointer; //1k buffer for answer string
-            _fsdUtility.SetFieldAttributes(session.CurrentModule.Memory.GetArray($"FSD-Fsdscb-{session.Channel}-flddat", FsdfldStruct.Size * 100), fields);
+            var is32Bit = session.CurrentModule.Is32Bit;
+            _fsdUtility.SetFieldAttributes(session.CurrentModule.Memory.GetArray($"FSD-Fsdscb-{session.Channel}-flddat", (ushort)(FsdfldStruct.GetSize(is32Bit) * 100)), fields, is32Bit);
             SaveFsdscbStruct(session, fsdscbStruct);
 
         }

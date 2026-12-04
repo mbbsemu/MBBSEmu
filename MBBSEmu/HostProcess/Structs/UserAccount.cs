@@ -319,8 +319,8 @@ namespace MBBSEmu.HostProcess.Structs
         /// </summary>
         public ushort daystt
         {
-            get => BitConverter.ToUInt16(Data, 274);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 274, 2);
+            get => BitConverter.ToUInt16(Data, 276);
+            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 276, 2);
         }
 
         /// <summary>
@@ -374,7 +374,31 @@ namespace MBBSEmu.HostProcess.Structs
 
         public readonly byte[] Data = new byte[Size];
 
+        /// <summary>
+        ///     16-bit (GCV2) sizeof(struct usracc) including 37-byte spare tail.
+        /// </summary>
         public const ushort Size = 338;
+
+        /// <summary>
+        ///     32-bit MajorBBS v10 (UStructs.h, #ifndef GCV2, MSVC /Zp8) sizeof(struct usracc):
+        ///     all field offsets 0..300 are identical to 16-bit; no spare[37], plus 3 bytes tail padding -> 304 (0x130).
+        /// </summary>
+        public const ushort Size32 = 304;
+
+        public static ushort GetSize(bool is32Bit) => is32Bit ? Size32 : Size;
+
+        /// <summary>
+        ///     Returns the struct bytes formatted for 16-bit (338 bytes) or 32-bit v10 (304 bytes).
+        /// </summary>
+        public byte[] GetData(bool is32Bit)
+        {
+            if (!is32Bit)
+                return Data;
+
+            var buf = new byte[Size32];
+            Array.Copy(Data, 0, buf, 0, 301);
+            return buf;
+        }
 
         /// <summary>
         ///     Constructor for UserAccount where you can specify the User's UserName and Sex via constructor parameters
