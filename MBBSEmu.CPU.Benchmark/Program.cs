@@ -1,139 +1,95 @@
-﻿using Iced.Intel;
-using MBBSEmu.Memory;
-using System;
-using System.IO;
+﻿using System;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
-using static Iced.Intel.AssemblerRegisters;
 
 namespace MBBSEmu.CPU.Benchmark
 {
-    class Program
+    /// <summary>
+    ///     CPU throughput benchmark for the 16-bit (CpuCore) and 32-bit (CpuCore32) x86 cores.
+    ///
+    ///     Usage:
+    ///       MBBSEmu.CPU.Benchmark [-cpu 16|32] [-workload int|fpu|string] [-realmode]
+    ///                             [-seconds N] [-warmup N]
+    ///
+    ///     Without -seconds it prints instructions per second once a second until a key is pressed.
+    ///     With -seconds it runs non-interactively: warms up for -warmup seconds (default 3) so the
+    ///     JIT can tier up with Dynamic PGO, measures for N seconds and prints a single RESULT line.
+    ///
+    ///     Note: a REP string instruction counts as one instruction, so the "string" workload's
+    ///     number is only comparable against the same core.
+    /// </summary>
+    public static class Program
     {
-        private CpuCore mbbsEmuCpuCore;
-        private ProtectedModeMemoryCore protectedModeMemoryCore;
-        private RealModeMemoryCore realModeMemoryCore;
-        private IMemoryCore memoryCore;
-        private ICpuRegisters mbbsEmuCpuRegisters;
-        private bool _isRunning;
-
-        public static void Main(string[] args)
+        public static int Main(string[] args)
         {
-            new Program().Execute(args);
-        }
+            var cpu = GetArg(args, "-cpu", "16");
+            var workload = GetArg(args, "-workload", "int").ToLowerInvariant();
+            var realMode = args.Any(a => a.Equals("-realmode", StringComparison.OrdinalIgnoreCase) || a.Equals("-real", StringComparison.OrdinalIgnoreCase));
+            var secondsArg = GetArg(args, "-seconds", null);
+            var warmup = double.Parse(GetArg(args, "-warmup", "3"));
 
-        public Program() { }
-
-        private void Execute(string[] args)
-        {
-            var realMode = args.Length == 1 && (args[0].Equals("-realmode") || args[0].Equals("-real"));
-
-            if (realMode)
-                memoryCore = realModeMemoryCore = new RealModeMemoryCore(logger: null);
-            else
-                memoryCore = protectedModeMemoryCore = new ProtectedModeMemoryCore(null);
-
-            mbbsEmuCpuCore = new CpuCore(logger: null);
-            mbbsEmuCpuRegisters = (ICpuRegisters)mbbsEmuCpuCore;
-            mbbsEmuCpuCore.Reset(memoryCore, null, null, null);
-
-            // Reset
-            mbbsEmuCpuRegisters.Zero();
-            mbbsEmuCpuCore.Reset();
-            memoryCore.Clear();
-            mbbsEmuCpuCore.Registers.CS = 0x1000;
-            mbbsEmuCpuCore.Registers.DS = 2;
-            mbbsEmuCpuCore.Registers.IP = 0;
-
-            var instructions = new Assembler(16);
-            var label_start = instructions.CreateLabel();
-            var label_loop = instructions.CreateLabel();
-            instructions.Label(ref label_start);
-            instructions.mov(__word_ptr[0], 1);
-            instructions.Label(ref label_loop);
-            instructions.mov(ax, __word_ptr[0]);
-            instructions.cmp(ax, 0x7FFF);
-            instructions.je(label_start);
-            instructions.inc(__word_ptr[0]);
-            instructions.jmp(label_loop);
-
-            CreateCodeSegment(instructions);
-            CreateDataSegment(new ReadOnlySpan<byte>());
-
-            _isRunning = true;
-            new Thread(RunThread).Start();
-            new Thread(MonitorThread).Start();
-
-            Console.ReadKey();
-            _isRunning = false;
-        }
-
-        private void RunThread()
-        {
-            while (_isRunning)
-                mbbsEmuCpuCore.Run(0x100000);
-        }
-
-        private void MonitorThread()
-        {
-            var lastCount = 0L;
-            while (_isRunning)
+            IBenchmarkCpu benchmark = cpu switch
             {
-                new AutoResetEvent(false).WaitOne(1000);
-                var currentCount = mbbsEmuCpuCore.InstructionCounter;
-                Console.WriteLine($"Instructions Per Second: {currentCount - lastCount}");
-                lastCount = currentCount;
-            }
-        }
+                "16" => new Cpu16Benchmark(workload, realMode),
+                "32" => new Cpu32Benchmark(workload),
+                _ => throw new ArgumentException($"Unknown -cpu {cpu}, expected 16 or 32")
+            };
 
-        private void CreateCodeSegment(Assembler instructions, ushort segmentOrdinal = 0x1000)
-        {
-            var stream = new MemoryStream();
-            instructions.Assemble(new StreamCodeWriter(stream), 0);
-
-            CreateCodeSegment(stream.ToArray(), segmentOrdinal);
-        }
-
-        private void CreateCodeSegment(ReadOnlySpan<byte> byteCode, ushort segmentOrdinal = 0x1000)
-        {
-            if (realModeMemoryCore != null)
+            var isRunning = true;
+            var runThread = new Thread(() =>
             {
-                realModeMemoryCore.SetArray(segmentOrdinal, 0, byteCode);
-                return;
+                while (Volatile.Read(ref isRunning))
+                    benchmark.Run(0x100000);
+            });
+            runThread.Start();
+
+            if (secondsArg == null)
+            {
+                var lastCount = 0L;
+                var monitor = new Thread(() =>
+                {
+                    while (Volatile.Read(ref isRunning))
+                    {
+                        Thread.Sleep(1000);
+                        var current = benchmark.InstructionCounter;
+                        Console.WriteLine($"Instructions Per Second: {current - lastCount}");
+                        lastCount = current;
+                    }
+                });
+                monitor.Start();
+                Console.ReadKey();
+                Volatile.Write(ref isRunning, false);
+                return 0;
             }
 
-            if (!protectedModeMemoryCore.HasSegment(segmentOrdinal))
-                protectedModeMemoryCore.AddSegment(segmentOrdinal);
-            protectedModeMemoryCore.SetArray(segmentOrdinal, 0, byteCode);
+            var seconds = double.Parse(secondsArg);
+            Thread.Sleep(TimeSpan.FromSeconds(warmup));
 
-            //Decode the Segment
-            var instructionList = new InstructionList();
-            var codeReader = new ByteArrayCodeReader(byteCode.ToArray());
-            var decoder = Decoder.Create(16, codeReader);
-            decoder.IP = 0x0;
+            var sw = Stopwatch.StartNew();
+            var startCount = benchmark.InstructionCounter;
+            Thread.Sleep(TimeSpan.FromSeconds(seconds));
+            var endCount = benchmark.InstructionCounter;
+            sw.Stop();
 
-            while (decoder.IP < (ulong)byteCode.Length)
-            {
-                decoder.Decode(out instructionList.AllocUninitializedElement());
-            }
+            Volatile.Write(ref isRunning, false);
+            runThread.Join();
 
-            CreateCodeSegment(instructionList, segmentOrdinal);
+            var ips = (endCount - startCount) / sw.Elapsed.TotalSeconds;
+            Console.WriteLine($"RESULT cpu={cpu} workload={workload}{(realMode ? " realmode" : "")} ips={ips:F0}");
+            return 0;
         }
 
-        private void CreateCodeSegment(InstructionList instructionList, ushort segmentOrdinal = 0x1000)
+        private static string GetArg(string[] args, string name, string defaultValue)
         {
-            protectedModeMemoryCore.AddSegment(segmentOrdinal, instructionList);
+            var i = Array.FindIndex(args, a => a.Equals(name, StringComparison.OrdinalIgnoreCase));
+            return i >= 0 && i + 1 < args.Length ? args[i + 1] : defaultValue;
         }
+    }
 
-        private void CreateDataSegment(ReadOnlySpan<byte> data, ushort segmentOrdinal = 2)
-        {
-            if (realModeMemoryCore != null)
-            {
-                realModeMemoryCore.SetArray(segmentOrdinal, 0, data);
-                return;
-            }
-
-            protectedModeMemoryCore.AddSegment(segmentOrdinal);
-            protectedModeMemoryCore.SetArray(segmentOrdinal, 0, data);
-        }
+    internal interface IBenchmarkCpu
+    {
+        long InstructionCounter { get; }
+        void Run(long instructions);
     }
 }
