@@ -82,6 +82,21 @@ namespace MBBSEmu.Memory
         private readonly Flat32CodeReader _codeReader;
         private readonly Decoder _decoder;
 
+        /// <summary>
+        ///     Decoded instruction cache: [64KB page][4KB code subpage][offset within subpage].
+        ///
+        ///     A subpage's array exists only once an instruction has been decoded from it (or an instruction
+        ///     decoded from the previous subpage runs into it), so a non-null subpage marks "contains code".
+        ///     Entries with Length == 0 are empty. Any write to a code subpage drops that subpage's cache,
+        ///     plus entries in the previous subpage whose bytes could run into it.
+        /// </summary>
+        private const int CODE_SUBPAGE_SHIFT = 12;
+        private const int CODE_SUBPAGE_SIZE = 1 << CODE_SUBPAGE_SHIFT;
+        private const int CODE_SUBPAGE_MASK = CODE_SUBPAGE_SIZE - 1;
+        private const int CODE_SUBPAGES_PER_PAGE = PAGE_SIZE / CODE_SUBPAGE_SIZE;
+        private const int MAX_INSTRUCTION_LENGTH = 15;
+        private readonly Instruction[][][] _decodeCache = new Instruction[0x10000][][];
+
         public Flat32MemoryCore(IMessageLogger logger) : base(logger)
         {
             _pagePointers = (byte**)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_pagePointerTable));
@@ -252,7 +267,11 @@ namespace MBBSEmu.Memory
         public byte GetByte32(uint address) => GetPageForAccess(address)[address & PAGE_MASK];
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void SetByte32(uint address, byte value) => GetPageForAccess(address)[address & PAGE_MASK] = value;
+        public void SetByte32(uint address, byte value)
+        {
+            GetPageForAccess(address)[address & PAGE_MASK] = value;
+            InvalidateCode(address, 1);
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ushort GetWord32(uint address)
@@ -275,6 +294,7 @@ namespace MBBSEmu.Memory
             {
                 var page = GetPageForAccess(address);
                 Unsafe.WriteUnaligned(ref page[off], value);
+                InvalidateCode(address, sizeof(ushort));
                 return;
             }
 
@@ -306,6 +326,7 @@ namespace MBBSEmu.Memory
             {
                 var page = GetPageForAccess(address);
                 Unsafe.WriteUnaligned(ref page[off], value);
+                InvalidateCode(address, sizeof(uint));
                 return;
             }
 
@@ -336,6 +357,7 @@ namespace MBBSEmu.Memory
             {
                 var page = GetPageForAccess(address);
                 Unsafe.WriteUnaligned(ref page[off], value);
+                InvalidateCode(address, sizeof(ulong));
                 return;
             }
 
@@ -370,6 +392,10 @@ namespace MBBSEmu.Memory
 
         public void SetBytes32(uint address, ReadOnlySpan<byte> data)
         {
+            if (data.Length == 0)
+                return;
+            InvalidateCode(address, data.Length);
+
             var read = 0;
             var cur = address;
             while (read < data.Length)
@@ -385,6 +411,10 @@ namespace MBBSEmu.Memory
 
         public void FillBytes32(uint address, int count, byte value)
         {
+            if (count <= 0)
+                return;
+            InvalidateCode(address, count);
+
             var written = 0;
             var cur = address;
             while (written < count)
@@ -395,6 +425,85 @@ namespace MBBSEmu.Memory
                 page.AsSpan(pageOff, chunk).Fill(value);
                 written += chunk;
                 cur += (uint)chunk;
+            }
+        }
+
+        /// <summary>
+        ///     Copies count bytes from source to destination with memmove semantics (overlap-safe), page by page
+        /// </summary>
+        public void CopyBytes32(uint destination, uint source, int count)
+        {
+            if (count <= 0)
+                return;
+            InvalidateCode(destination, count);
+
+            // Copy backwards when the destination overlaps the end of the source, so source bytes aren't
+            // overwritten before they're read
+            var backwards = destination > source && destination - source < (uint)count;
+            var done = 0;
+            while (done < count)
+            {
+                var remaining = count - done;
+                int chunk;
+                uint src, dst;
+                if (!backwards)
+                {
+                    src = source + (uint)done;
+                    dst = destination + (uint)done;
+                    chunk = Math.Min(remaining, Math.Min(PAGE_SIZE - (int)(src & PAGE_MASK), PAGE_SIZE - (int)(dst & PAGE_MASK)));
+                }
+                else
+                {
+                    var srcEnd = source + (uint)remaining; // exclusive
+                    var dstEnd = destination + (uint)remaining;
+                    chunk = Math.Min(remaining, Math.Min((int)((srcEnd - 1) & PAGE_MASK) + 1, (int)((dstEnd - 1) & PAGE_MASK) + 1));
+                    src = srcEnd - (uint)chunk;
+                    dst = dstEnd - (uint)chunk;
+                }
+
+                var srcPage = GetPageForAccess(src);
+                var dstPage = GetPageForAccess(dst);
+                Buffer.BlockCopy(srcPage, (int)(src & PAGE_MASK), dstPage, (int)(dst & PAGE_MASK), chunk);
+                done += chunk;
+            }
+        }
+
+        /// <summary>
+        ///     Stores count elements of width bytes (1, 2 or 4) holding value, starting at address
+        /// </summary>
+        public void FillPattern32(uint address, int count, int width, uint value)
+        {
+            if (count <= 0)
+                return;
+
+            if (width == 1 || (width == 2 && (byte)value == (byte)(value >> 8)) ||
+                (width == 4 && value == (byte)value * 0x01010101u))
+            {
+                FillBytes32(address, count * width, (byte)value);
+                return;
+            }
+
+            var total = count * width;
+            InvalidateCode(address, total);
+            var written = 0;
+            while (written < total)
+            {
+                var cur = address + (uint)written;
+                var off = (int)(cur & PAGE_MASK);
+                var elements = Math.Min((total - written) / width, (PAGE_SIZE - off) / width);
+                if (elements == 0)
+                {
+                    // Element straddles a page boundary
+                    if (width == 2) SetWord32(cur, (ushort)value);
+                    else SetDWord32(cur, value);
+                    written += width;
+                    continue;
+                }
+
+                var span = GetPageForAccess(cur).AsSpan(off, elements * width);
+                if (width == 2) MemoryMarshal.Cast<byte, ushort>(span).Fill((ushort)value);
+                else MemoryMarshal.Cast<byte, uint>(span).Fill(value);
+                written += elements * width;
             }
         }
 
@@ -428,12 +537,94 @@ namespace MBBSEmu.Memory
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Instruction GetInstruction32(uint eip)
         {
-            _codeReader.Reset(eip, 15);
+            var subpages = _decodeCache[eip >> 16];
+            if (subpages != null)
+            {
+                var entries = subpages[(eip >> CODE_SUBPAGE_SHIFT) & (CODE_SUBPAGES_PER_PAGE - 1)];
+                if (entries != null)
+                {
+                    ref var cached = ref entries[eip & CODE_SUBPAGE_MASK];
+                    if (cached.Length != 0)
+                        return cached;
+                }
+            }
+
+            return DecodeAndCache(eip);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Instruction DecodeAndCache(uint eip)
+        {
+            _codeReader.Reset(eip, MAX_INSTRUCTION_LENGTH);
             _decoder.IP = eip;
             _decoder.Decode(out var instruction);
+
+            // Don't cache a decode that ran off mapped memory; it'll be retried (and fault) next time
+            if (instruction.Length == 0 || _pages[eip >> 16] == null)
+                return instruction;
+
+            var lastByte = eip + (uint)instruction.Length - 1;
+            if (lastByte < eip || _pages[lastByte >> 16] == null)
+                return instruction;
+
+            GetOrCreateCodeSubpage(eip)[eip & CODE_SUBPAGE_MASK] = instruction;
+
+            // Mark the subpage the instruction runs into, so a write there invalidates this entry too
+            if ((lastByte >> CODE_SUBPAGE_SHIFT) != (eip >> CODE_SUBPAGE_SHIFT))
+                GetOrCreateCodeSubpage(lastByte);
+
             return instruction;
+        }
+
+        private Instruction[] GetOrCreateCodeSubpage(uint address)
+        {
+            var subpages = _decodeCache[address >> 16] ??= new Instruction[CODE_SUBPAGES_PER_PAGE][];
+            return subpages[(address >> CODE_SUBPAGE_SHIFT) & (CODE_SUBPAGES_PER_PAGE - 1)] ??= new Instruction[CODE_SUBPAGE_SIZE];
+        }
+
+        /// <summary>
+        ///     Called on every write: drops cached instructions if [address, address + length) touches code
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void InvalidateCode(uint address, int length)
+        {
+            if (_decodeCache[address >> 16] == null && _decodeCache[(uint)(address + length - 1) >> 16] == null)
+                return;
+
+            InvalidateCodeSlow(address, length);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void InvalidateCodeSlow(uint address, int length)
+        {
+            var first = address >> CODE_SUBPAGE_SHIFT;
+            var last = (uint)(address + length - 1) >> CODE_SUBPAGE_SHIFT;
+            if (last < first)
+                last = 0xFFFFFFFFu >> CODE_SUBPAGE_SHIFT;
+
+            for (var subpage = first; ; subpage++)
+            {
+                var subpages = _decodeCache[subpage >> 4];
+                if (subpages != null && subpages[subpage & 0xF] != null)
+                {
+                    subpages[subpage & 0xF] = null;
+
+                    // Instructions starting in the last 14 bytes of the previous subpage may run into this one
+                    if (subpage > 0)
+                    {
+                        var prevSubpages = _decodeCache[(subpage - 1) >> 4];
+                        var prev = prevSubpages?[(subpage - 1) & 0xF];
+                        if (prev != null)
+                            Array.Clear(prev, CODE_SUBPAGE_SIZE - (MAX_INSTRUCTION_LENGTH - 1), MAX_INSTRUCTION_LENGTH - 1);
+                    }
+                }
+
+                if (subpage == last)
+                    break;
+            }
         }
 
         // *** IMemoryCore Implementation (bridging segment:offset to flat 32-bit address) ***
@@ -520,6 +711,7 @@ namespace MBBSEmu.Memory
             _nextThunkAddress = THUNK_BASE + 0x10;
             _allocatedSizes.Clear();
             _bigMemoryBlocks.Clear();
+            Array.Clear(_decodeCache, 0, _decodeCache.Length);
             InitializeTeb();
         }
 

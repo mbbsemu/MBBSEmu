@@ -1731,6 +1731,24 @@ namespace MBBSEmu.CPU
             var rep = _ins.HasRepPrefix || _ins.HasRepePrefix || _ins.HasRepnePrefix;
             if (rep && Registers.ECX == 0) return;
 
+            // Bulk path: a forward REP MOVS is a memmove when the destination doesn't start inside the
+            // source run (that overlap replicates a pattern byte-by-byte, so it takes the element loop)
+            if (rep && !Registers.DirectionFlag && Registers.ECX <= int.MaxValue / width)
+            {
+                var total = (uint)(Registers.ECX * (uint)width);
+                var src = Registers.ESI;
+                var dst = Registers.EDI;
+                if ((ulong)src + total <= 0x1_0000_0000UL && (ulong)dst + total <= 0x1_0000_0000UL &&
+                    (dst <= src || dst - src >= total))
+                {
+                    _memory.CopyBytes32(dst, src, (int)total);
+                    Registers.ESI = src + total;
+                    Registers.EDI = dst + total;
+                    Registers.ECX = 0;
+                    return;
+                }
+            }
+
             do
             {
                 if (width == 1) _memory.SetByte32(Registers.EDI, _memory.GetByte32(Registers.ESI));
@@ -1747,6 +1765,20 @@ namespace MBBSEmu.CPU
             var step = (uint)(Registers.DirectionFlag ? -width : width);
             var rep = _ins.HasRepPrefix || _ins.HasRepePrefix || _ins.HasRepnePrefix;
             if (rep && Registers.ECX == 0) return;
+
+            // Bulk path: forward REP STOS is a pattern fill
+            if (rep && !Registers.DirectionFlag && Registers.ECX <= int.MaxValue / width)
+            {
+                var total = (uint)(Registers.ECX * (uint)width);
+                var dst = Registers.EDI;
+                if ((ulong)dst + total <= 0x1_0000_0000UL)
+                {
+                    _memory.FillPattern32(dst, (int)Registers.ECX, width, Registers.EAX);
+                    Registers.EDI = dst + total;
+                    Registers.ECX = 0;
+                    return;
+                }
+            }
 
             do
             {

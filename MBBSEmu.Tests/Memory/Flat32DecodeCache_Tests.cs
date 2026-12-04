@@ -1,0 +1,123 @@
+using FluentAssertions;
+using Iced.Intel;
+using MBBSEmu.CPU;
+using MBBSEmu.Logging;
+using MBBSEmu.Memory;
+using System.IO;
+using Xunit;
+using static Iced.Intel.AssemblerRegisters;
+
+namespace MBBSEmu.Tests.Memory
+{
+    public class Flat32DecodeCache_Tests : TestBase
+    {
+        private const uint CodeBase = 0x10001000;
+        private readonly Flat32MemoryCore _memory = new(new MessageLogger());
+
+        private byte[] Assemble(System.Action<Assembler> build, uint address = CodeBase)
+        {
+            var asm = new Assembler(32);
+            build(asm);
+            var ms = new MemoryStream();
+            asm.Assemble(new StreamCodeWriter(ms), address);
+            return ms.ToArray();
+        }
+
+        private uint Run()
+        {
+            var cpu = new CpuCore32(new MessageLogger());
+            cpu.Reset(_memory, null, null, null);
+            cpu.PushDWord(Flat32MemoryCore.HALT_SENTINEL);
+            cpu.Registers.EIP = CodeBase;
+            cpu.Run();
+            return cpu.Registers.EAX;
+        }
+
+        [Fact]
+        public void CachedInstruction_IsReused()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 1); a.ret(); }));
+
+            var first = _memory.GetInstruction32(CodeBase);
+            var second = _memory.GetInstruction32(CodeBase);
+
+            second.Should().Be(first);
+            first.Mnemonic.Should().Be(Mnemonic.Mov);
+        }
+
+        [Theory]
+        [InlineData(0)] // SetBytes32
+        [InlineData(1)] // SetDWord32 on the immediate
+        [InlineData(2)] // SetByte32 on the immediate
+        [InlineData(3)] // FillBytes32
+        public void WriteToCode_InvalidatesCache(int writeKind)
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 1); a.ret(); }));
+            Run().Should().Be(1u);
+
+            // mov eax, imm32 is B8 xx xx xx xx: patch the immediate
+            switch (writeKind)
+            {
+                case 0: _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 2); a.ret(); })); break;
+                case 1: _memory.SetDWord32(CodeBase + 1, 2); break;
+                case 2: _memory.SetByte32(CodeBase + 1, 2); break;
+                case 3: _memory.FillBytes32(CodeBase + 1, 1, 2); break;
+            }
+
+            Run().Should().Be(2u);
+        }
+
+        [Fact]
+        public void WriteIntoNextSubpage_InvalidatesInstructionThatRunsIntoIt()
+        {
+            // mov eax, imm32 starting 2 bytes before a 4KB boundary: its immediate lies in the next subpage
+            const uint address = 0x10001FFE;
+            _memory.EnsureRange(0x10000000, 0x10000);
+            _memory.SetBytes32(address, Assemble(a => { a.mov(eax, 1); a.ret(); }, address));
+            _memory.GetInstruction32(address).Immediate32.Should().Be(1u);
+
+            _memory.SetDWord32(address + 1, 7); // crosses into 0x10002000
+
+            _memory.GetInstruction32(address).Immediate32.Should().Be(7u);
+
+            _memory.SetByte32(0x10002001, 9); // immediate byte 2, in the next subpage only
+            _memory.GetInstruction32(address).Immediate32.Should().Be(0x00090007u);
+        }
+
+        [Fact]
+        public void SelfModifyingCode_SeesNewInstruction()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            var target = CodeBase + 0x40;
+            _memory.SetBytes32(target, Assemble(a => { a.mov(eax, 1); a.ret(); }, target));
+
+            // call target (caches it), patch its immediate to 5 with a store, call it again
+            _memory.SetBytes32(CodeBase, Assemble(a =>
+            {
+                a.mov(edx, target);
+                a.call(edx);
+                a.mov(__dword_ptr[target + 1], 5);
+                a.call(edx);
+                a.ret();
+            }));
+
+            Run().Should().Be(5u);
+        }
+
+        [Fact]
+        public void Clear_DropsCache()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 1); a.ret(); }));
+            _memory.GetInstruction32(CodeBase);
+
+            _memory.Clear();
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, Assemble(a => { a.mov(eax, 3); a.ret(); }));
+
+            Run().Should().Be(3u);
+        }
+    }
+}
