@@ -86,6 +86,44 @@ namespace MBBSEmu.Tests.Memory
             _memory.GetInstruction32(address).Immediate32.Should().Be(0x00090007u);
         }
 
+        [Theory]
+        [InlineData(0)] // SetBytes32
+        [InlineData(1)] // FillBytes32
+        [InlineData(2)] // CopyBytes32
+        public void WriteSpanningSeveralPages_InvalidatesCodeInTheMiddlePage(int writeKind)
+        {
+            // Code cached in page 0x1001; the write starts in 0x1000 and ends in 0x1002, neither of which holds code
+            const uint code = 0x10010100;
+            _memory.EnsureRange(0x10000000, 0x30000);
+            _memory.EnsureRange(0x20000000, 0x30000);
+            _memory.SetBytes32(code, Assemble(a => { a.mov(eax, 1); a.ret(); }, code));
+            _memory.GetInstruction32(code).Immediate32.Should().Be(1u);
+
+            const uint start = 0x1000F000;
+            const int length = 0x12000; // through 0x10021000
+            var replacement = new byte[length];
+            Assemble(a => { a.mov(eax, 2); a.ret(); }, code).CopyTo(replacement, (int)(code - start));
+            switch (writeKind)
+            {
+                case 0:
+                    _memory.SetBytes32(start, replacement);
+                    break;
+                case 1:
+                    _memory.FillBytes32(start, length, 0x90); // NOPs
+                    break;
+                default:
+                    _memory.SetBytes32(0x2000F000, replacement);
+                    _memory.CopyBytes32(start, 0x2000F000, length);
+                    break;
+            }
+
+            var ins = _memory.GetInstruction32(code);
+            if (writeKind == 1)
+                ins.Mnemonic.Should().Be(Mnemonic.Nop);
+            else
+                ins.Immediate32.Should().Be(2u);
+        }
+
         [Fact]
         public void SelfModifyingCode_SeesNewInstruction()
         {

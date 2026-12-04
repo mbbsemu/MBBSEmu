@@ -55,6 +55,16 @@ namespace MBBSEmu.HostProcess.ExportedModules
             return (uint)high << 16 | low;
         }
 
+        /// <summary>
+        ///     A 64-bit argument (long long / __int64), 8 bytes on the 32-bit stack
+        /// </summary>
+        public ulong NextQWord()
+        {
+            var low = NextDWord();
+            var high = NextDWord();
+            return (ulong)high << 32 | low;
+        }
+
         public int NextInt() => Is32Bit ? (int)NextDWord() : (short)NextWord();
 
         public uint NextUInt() => Is32Bit ? NextDWord() : NextWord();
@@ -115,8 +125,10 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private enum ArgumentSize
         {
             Default,
+            Char,      //hh (32-bit MSVC only)
             Short,
             Long,
+            LongLong,  //ll, I64 (32-bit MSVC only)
             LongDouble
         }
 
@@ -239,12 +251,30 @@ namespace MBBSEmu.HostProcess.ExportedModules
                             i++;
                             break;
                         case (byte)'h':
-                            spec.Size = ArgumentSize.Short;
+                            spec.Size = arguments.Is32Bit && spec.Size == ArgumentSize.Short ? ArgumentSize.Char : ArgumentSize.Short;
                             i++;
                             break;
                         case (byte)'l':
-                            spec.Size = ArgumentSize.Long;
+                            spec.Size = arguments.Is32Bit && spec.Size == ArgumentSize.Long ? ArgumentSize.LongLong : ArgumentSize.Long;
                             i++;
+                            break;
+                        case (byte)'I' when arguments.Is32Bit:
+                            //MSVC: I64 = 64-bit, I32 = 32-bit, I alone = size_t (32-bit here)
+                            if (i + 2 < format.Length && format[i + 1] == (byte)'6' && format[i + 2] == (byte)'4')
+                            {
+                                spec.Size = ArgumentSize.LongLong;
+                                i += 3;
+                            }
+                            else if (i + 2 < format.Length && format[i + 1] == (byte)'3' && format[i + 2] == (byte)'2')
+                            {
+                                spec.Size = ArgumentSize.Long;
+                                i += 3;
+                            }
+                            else
+                            {
+                                spec.Size = ArgumentSize.Long;
+                                i++;
+                            }
                             break;
                         case (byte)'L':
                             spec.Size = ArgumentSize.LongDouble;
@@ -272,10 +302,17 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     case 'd':
                     case 'i':
                         {
-                            long value = spec.Size == ArgumentSize.Long
-                                ? (int)arguments.NextDWord()
-                                : (spec.Size == ArgumentSize.Short ? (short)arguments.NextInt() : arguments.NextInt());
-                            WriteInteger(output, (ulong)Math.Abs(value), value < 0, 10, upperCase: false, signed: true, spec);
+                            long value = spec.Size switch
+                            {
+                                ArgumentSize.LongLong => (long)arguments.NextQWord(),
+                                ArgumentSize.Long => (int)arguments.NextDWord(),
+                                ArgumentSize.Short => (short)arguments.NextInt(),
+                                ArgumentSize.Char => (sbyte)arguments.NextInt(),
+                                _ => arguments.NextInt()
+                            };
+                            //Negate in unsigned arithmetic so long.MinValue doesn't overflow
+                            var magnitude = value < 0 ? (ulong)-(value + 1) + 1 : (ulong)value;
+                            WriteInteger(output, magnitude, value < 0, 10, upperCase: false, signed: true, spec);
                             break;
                         }
                     case 'u':
@@ -283,9 +320,14 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     case 'x':
                     case 'X':
                         {
-                            ulong value = spec.Size == ArgumentSize.Long
-                                ? arguments.NextDWord()
-                                : (spec.Size == ArgumentSize.Short ? (ushort)arguments.NextUInt() : arguments.NextUInt());
+                            ulong value = spec.Size switch
+                            {
+                                ArgumentSize.LongLong => arguments.NextQWord(),
+                                ArgumentSize.Long => arguments.NextDWord(),
+                                ArgumentSize.Short => (ushort)arguments.NextUInt(),
+                                ArgumentSize.Char => (byte)arguments.NextUInt(),
+                                _ => arguments.NextUInt()
+                            };
                             var radix = type switch { 'u' => 10, 'o' => 8, _ => 16 };
                             WriteInteger(output, value, negative: false, radix, upperCase: type == 'X', signed: false, spec);
                             break;
@@ -331,10 +373,29 @@ namespace MBBSEmu.HostProcess.ExportedModules
                             if (pointer.IsNull() || !segmentExists(pointer.Segment))
                                 break;
 
-                            if (arguments.Is32Bit || spec.Size == ArgumentSize.Long)
-                                memory.SetDWord(pointer, (uint)output.Length);
-                            else
-                                memory.SetWord(pointer, (ushort)output.Length);
+                            //The size modifier gives the target's width: %hhn byte, %hn short, %n int, %ln long, %lln long long
+                            switch (spec.Size)
+                            {
+                                case ArgumentSize.Char:
+                                    memory.SetByte(pointer, (byte)output.Length);
+                                    break;
+                                case ArgumentSize.Short:
+                                    memory.SetWord(pointer, (ushort)output.Length);
+                                    break;
+                                case ArgumentSize.LongLong:
+                                    memory.SetDWord(pointer, (uint)output.Length);
+                                    memory.SetDWord(pointer + 4, 0);
+                                    break;
+                                case ArgumentSize.Long:
+                                    memory.SetDWord(pointer, (uint)output.Length);
+                                    break;
+                                default:
+                                    if (arguments.Is32Bit)
+                                        memory.SetDWord(pointer, (uint)output.Length);
+                                    else
+                                        memory.SetWord(pointer, (ushort)output.Length);
+                                    break;
+                            }
                             break;
                         }
                     default:

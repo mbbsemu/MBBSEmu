@@ -433,7 +433,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         // KERNEL32.dll (stdcall — returns argument byte count to clean off stack)
         // =========================================================================
 
-        private uint ResolveKernel32Import(PEImportEntry imp)
+        internal uint ResolveKernel32Import(PEImportEntry imp)
         {
             var name = imp.IsByOrdinal ? $"#{imp.Ordinal}" : imp.Name;
             Func<ICpuRegisters, int> handler = name switch
@@ -543,6 +543,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
                 "HeapFree" => regs =>
                 {
+                    _memory.Free(FarPtr.FromUInt32(_memory.GetDWord32(regs.ESP + 12u)));
                     regs.EAX = 1;
                     return 12;
                 },
@@ -755,7 +756,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         // UCRT / api-ms-win-crt-* / MSVCRT (cdecl — caller cleans stack)
         // =========================================================================
 
-        private uint ResolveCrtImport(PEImportEntry imp)
+        internal uint ResolveCrtImport(PEImportEntry imp)
         {
             var name = imp.IsByOrdinal ? $"#{imp.Ordinal}" : imp.Name;
             Func<ICpuRegisters, int> handler = name switch
@@ -887,7 +888,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     var count = _memory.GetDWord32(regs.ESP + 4u);
                     var size = _memory.GetDWord32(regs.ESP + 8u);
-                    regs.EAX = AllocateHeap32(count * size);
+                    var total = (ulong)count * size;
+                    // An overflowing count * size must fail, not wrap to a small block (heap memory is zeroed)
+                    regs.EAX = total > uint.MaxValue ? 0u : AllocateHeap32((uint)total);
                     return 0;
                 },
                 "realloc" => regs =>
@@ -897,7 +900,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = ReallocHeap32(oldPtr, size);
                     return 0;
                 },
-                "free" => regs => 0,
+                "free" => regs =>
+                {
+                    _memory.Free(FarPtr.FromUInt32(_memory.GetDWord32(regs.ESP + 4u)));
+                    return 0;
+                },
 
                 // UCRT stdio
                 "__stdio_common_vsprintf" or "__stdio_common_vsprintf_s" => regs =>
@@ -1115,9 +1122,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         {
             var haystackAddr = _memory.GetDWord32(regs.ESP + 4u);
             var needleAddr = _memory.GetDWord32(regs.ESP + 8u);
-            var haystack = ReadCString(haystackAddr);
-            var needle = ReadCString(needleAddr);
-            var idx = haystack.IndexOf(needle, StringComparison.Ordinal);
+            // Compare raw bytes: decoding as ASCII would turn every byte >= 0x80 into '?'
+            var needle = _memory.GetString32(needleAddr, stripNull: true).ToArray();
+            var haystack = _memory.GetString32(haystackAddr, stripNull: true);
+            var idx = haystack.IndexOf(needle);
             regs.EAX = idx >= 0 ? haystackAddr + (uint)idx : 0u;
             return 0;
         }

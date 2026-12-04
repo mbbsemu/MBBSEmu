@@ -47,6 +47,18 @@ namespace MBBSEmu.Memory
         private uint _nextImageAddress = IMAGE_DEFAULT_BASE;
         private uint _nextThunkAddress = THUNK_BASE + 0x10;
         private readonly Dictionary<uint, int> _allocatedSizes = new();
+
+        /// <summary>
+        ///     Heap blocks: every allocation is rounded up to a size class; freed blocks go on that class's free list
+        ///     and are handed out (zeroed) again before the bump pointer grows the heap
+        /// </summary>
+        private readonly Dictionary<uint, uint> _blockClassSizes = new();
+        private readonly Dictionary<uint, Stack<uint>> _freeBlocks = new();
+
+        /// <summary>
+        ///     64KB pages occupied by mapped PE images, which the heap's bump pointer must skip
+        /// </summary>
+        private readonly bool[] _imagePages = new bool[0x10000];
         private readonly PointerDictionary<Dictionary<ushort, FarPtr>> _bigMemoryBlocks = new();
 
         private sealed class Flat32CodeReader : CodeReader
@@ -226,6 +238,8 @@ namespace MBBSEmu.Memory
 
             _nextImageAddress = Math.Max(_nextImageAddress, loadBase + alignedSize);
             peFile.LoadedImageBase = loadBase;
+            for (var p = loadBase >> 16; p <= (uint)(((ulong)loadBase + alignedSize - 1) >> 16); p++)
+                _imagePages[p] = true;
 
             // Allocate and zero the entire virtual image
             EnsureRange(loadBase, peFile.SizeOfImage);
@@ -591,10 +605,38 @@ namespace MBBSEmu.Memory
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void InvalidateCode(uint address, int length)
         {
-            if (_decodeCache[address >> 16] == null && _decodeCache[(uint)(address + length - 1) >> 16] == null)
+            var firstPage = address >> 16;
+            var lastPage = (uint)(address + length - 1) >> 16;
+            if (lastPage == firstPage)
+            {
+                if (_decodeCache[firstPage] != null)
+                    InvalidateCodeSlow(address, length);
                 return;
+            }
 
-            InvalidateCodeSlow(address, length);
+            InvalidateCodeMultiPage(address, length);
+        }
+
+        /// <summary>
+        ///     A write spanning several 64KB pages: any page in between may hold cached code, not just the ends
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void InvalidateCodeMultiPage(uint address, int length)
+        {
+            var page = address >> 16;
+            var lastPage = (uint)(address + length - 1) >> 16;
+            while (true)
+            {
+                if (_decodeCache[page] != null)
+                {
+                    InvalidateCodeSlow(address, length);
+                    return;
+                }
+
+                if (page == lastPage)
+                    return;
+                page = (page + 1) & 0xFFFF;
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -656,41 +698,101 @@ namespace MBBSEmu.Memory
         public Instruction Recompile(ushort segment, ushort instructionPointer) =>
             GetInstruction32(ToFlat(segment, instructionPointer));
 
+        /// <summary>
+        ///     Rounds an allocation up to its size class: 8-byte aligned, four classes per power of two (at most 25% waste)
+        ///     up to 0xFF00 bytes, and whole 64KB pages above that
+        /// </summary>
+        internal static uint SizeClass(uint size)
+        {
+            if (size <= 16)
+                return 16;
+            if (size > 0xFF00)
+                return (uint)(((ulong)size + PAGE_MASK) & ~(ulong)PAGE_MASK);
+
+            var shift = 31 - System.Numerics.BitOperations.LeadingZeroCount(size - 1);
+            var step = Math.Max(8u, 1u << (shift - 2));
+            return Math.Min((size + step - 1) & ~(step - 1), 0xFF00u);
+        }
+
         public override FarPtr Malloc(uint size)
         {
             if (size == 0)
                 size = 4;
 
-            // Align to 8 bytes
-            var alignedSize = (size + 7u) & ~7u;
+            var classSize = SizeClass(size);
 
-            // Keep allocations <= 0xFF00 within a single 64KB page so FarPtr offset math never wraps
-            if (alignedSize <= 0xFF00)
+            // Reuse a freed block of the same class, zeroed like fresh heap memory
+            if (_freeBlocks.TryGetValue(classSize, out var freeList) && freeList.Count > 0)
             {
-                var pageOff = _nextHeapAddress & PAGE_MASK;
-                if (pageOff + alignedSize > PAGE_SIZE)
-                    _nextHeapAddress = (_nextHeapAddress & ~0xFFFFu) + PAGE_SIZE + 8;
+                var reused = freeList.Pop();
+                FillBytes32(reused, (int)classSize, 0);
+                _blockClassSizes[reused] = classSize;
+                _allocatedSizes[reused] = (int)size;
+                return FarPtr.FromUInt32(reused);
             }
 
-            if ((ulong)_nextHeapAddress + alignedSize > HEAP_END)
+            uint addr;
+            while (true)
             {
-                _logger.Warn($"Failed to allocate {size} bytes in 32-bit flat heap");
-                return FarPtr.Empty;
+                // Keep allocations <= 0xFF00 within a single 64KB page so FarPtr offset math never wraps
+                if (classSize <= 0xFF00)
+                {
+                    var pageOff = _nextHeapAddress & PAGE_MASK;
+                    if (pageOff + classSize > PAGE_SIZE)
+                        _nextHeapAddress = (_nextHeapAddress & ~0xFFFFu) + PAGE_SIZE + 8;
+                }
+
+                if ((ulong)_nextHeapAddress + classSize > HEAP_END)
+                {
+                    _logger?.Warn($"Failed to allocate {size} bytes in 32-bit flat heap");
+                    return FarPtr.Empty;
+                }
+
+                // Skip over any PE image mapped inside the heap range
+                addr = _nextHeapAddress;
+                var lastPage = (addr + classSize - 1) >> 16;
+                var imagePage = -1;
+                for (var p = addr >> 16; p <= lastPage; p++)
+                {
+                    if (_imagePages[p])
+                    {
+                        imagePage = (int)p;
+                        break;
+                    }
+                }
+
+                if (imagePage < 0)
+                    break;
+
+                var next = (uint)imagePage + 1;
+                while (next < 0x10000 && _imagePages[next])
+                    next++;
+                _nextHeapAddress = (next << 16) + 8;
             }
 
-            var addr = _nextHeapAddress;
-            _nextHeapAddress += alignedSize;
-            EnsureRange(addr, alignedSize);
+            _nextHeapAddress += classSize;
+            EnsureRange(addr, classSize);
+            _blockClassSizes[addr] = classSize;
             _allocatedSizes[addr] = (int)size;
             return FarPtr.FromUInt32(addr);
         }
 
+        /// <summary>
+        ///     Returns a heap block for reuse. Pointers that aren't live heap blocks (already freed, static data) are ignored
+        /// </summary>
         public override void Free(FarPtr ptr)
         {
             if (ptr == null || ptr.IsNull())
                 return;
 
-            _allocatedSizes.Remove(ptr.ToUInt32());
+            var addr = ptr.ToUInt32();
+            if (!_blockClassSizes.Remove(addr, out var classSize))
+                return;
+
+            _allocatedSizes.Remove(addr);
+            if (!_freeBlocks.TryGetValue(classSize, out var freeList))
+                _freeBlocks[classSize] = freeList = new Stack<uint>();
+            freeList.Push(addr);
         }
 
         public int GetAllocatedMemorySize(FarPtr ptr)
@@ -710,6 +812,9 @@ namespace MBBSEmu.Memory
             _nextImageAddress = IMAGE_DEFAULT_BASE;
             _nextThunkAddress = THUNK_BASE + 0x10;
             _allocatedSizes.Clear();
+            _blockClassSizes.Clear();
+            _freeBlocks.Clear();
+            Array.Clear(_imagePages);
             _bigMemoryBlocks.Clear();
             Array.Clear(_decodeCache, 0, _decodeCache.Length);
             InitializeTeb();

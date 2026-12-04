@@ -1003,10 +1003,21 @@ namespace MBBSEmu.CPU
                 return;
             }
 
-            if (GetOpSize(0) == 2)
-                WriteOp16(0, PopWord());
-            else
-                WriteOp32(0, PopDWord());
+            // ESP is incremented before a memory destination's address is computed (it may be ESP-relative), but if the
+            // store faults the instruction must not have happened, so ESP is restored
+            var esp = Registers.ESP;
+            try
+            {
+                if (GetOpSize(0) == 2)
+                    WriteOp16(0, PopWord());
+                else
+                    WriteOp32(0, PopDWord());
+            }
+            catch
+            {
+                Registers.ESP = esp;
+                throw;
+            }
         }
 
         private void Op_Pushad()
@@ -1353,32 +1364,49 @@ namespace MBBSEmu.CPU
             }
         }
 
+        /// <summary>
+        ///     #DE: a zero divisor, or a quotient that doesn't fit the destination
+        /// </summary>
+        private static DivideByZeroException DivideError(string reason) =>
+            new($"Divide error (#DE): {reason}");
+
         private void Op_Div()
         {
             switch (GetOpSize(0))
             {
                 case 1:
-                    var d1 = ReadOp8(0);
-                    if (d1 == 0) throw new DivideByZeroException();
-                    var q1 = Registers.AX / d1;
-                    var m1 = Registers.AX % d1;
-                    Registers.AL = (byte)q1;
-                    Registers.AH = (byte)m1;
+                {
+                    var d = ReadOp8(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    var q = (uint)Registers.AX / d;
+                    if (q > byte.MaxValue) throw DivideError("quotient overflow");
+                    var m = (uint)Registers.AX % d;
+                    Registers.AL = (byte)q;
+                    Registers.AH = (byte)m;
                     break;
+                }
                 case 2:
-                    var d2 = ReadOp16(0);
-                    if (d2 == 0) throw new DivideByZeroException();
-                    var n2 = ((uint)Registers.DX << 16) | Registers.AX;
-                    Registers.AX = (ushort)(n2 / d2);
-                    Registers.DX = (ushort)(n2 % d2);
+                {
+                    var d = ReadOp16(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    var n = ((uint)Registers.DX << 16) | Registers.AX;
+                    var q = n / d;
+                    if (q > ushort.MaxValue) throw DivideError("quotient overflow");
+                    Registers.AX = (ushort)q;
+                    Registers.DX = (ushort)(n % d);
                     break;
+                }
                 case 4:
-                    var d4 = ReadOp32(0);
-                    if (d4 == 0) throw new DivideByZeroException();
-                    var n4 = ((ulong)Registers.EDX << 32) | Registers.EAX;
-                    Registers.EAX = (uint)(n4 / d4);
-                    Registers.EDX = (uint)(n4 % d4);
+                {
+                    var d = ReadOp32(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    var n = ((ulong)Registers.EDX << 32) | Registers.EAX;
+                    var q = n / d;
+                    if (q > uint.MaxValue) throw DivideError("quotient overflow");
+                    Registers.EAX = (uint)q;
+                    Registers.EDX = (uint)(n % d);
                     break;
+                }
             }
         }
 
@@ -1387,26 +1415,40 @@ namespace MBBSEmu.CPU
             switch (GetOpSize(0))
             {
                 case 1:
-                    var d1 = (sbyte)ReadOp8(0);
-                    if (d1 == 0) throw new DivideByZeroException();
-                    var n1 = (short)Registers.AX;
-                    Registers.AL = (byte)(n1 / d1);
-                    Registers.AH = (byte)(n1 % d1);
+                {
+                    int d = (sbyte)ReadOp8(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    int n = (short)Registers.AX;
+                    var q = n / d;
+                    if (q < sbyte.MinValue || q > sbyte.MaxValue) throw DivideError("quotient overflow");
+                    Registers.AL = (byte)q;
+                    Registers.AH = (byte)(n % d);
                     break;
+                }
                 case 2:
-                    var d2 = (short)ReadOp16(0);
-                    if (d2 == 0) throw new DivideByZeroException();
-                    var n2 = (int)(((uint)Registers.DX << 16) | Registers.AX);
-                    Registers.AX = (ushort)(n2 / d2);
-                    Registers.DX = (ushort)(n2 % d2);
+                {
+                    long d = (short)ReadOp16(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    long n = (int)(((uint)Registers.DX << 16) | Registers.AX);
+                    var q = n / d;
+                    if (q < short.MinValue || q > short.MaxValue) throw DivideError("quotient overflow");
+                    Registers.AX = (ushort)q;
+                    Registers.DX = (ushort)(n % d);
                     break;
+                }
                 case 4:
-                    var d4 = (int)ReadOp32(0);
-                    if (d4 == 0) throw new DivideByZeroException();
-                    var n4 = (long)(((ulong)Registers.EDX << 32) | Registers.EAX);
-                    Registers.EAX = (uint)(n4 / d4);
-                    Registers.EDX = (uint)(n4 % d4);
+                {
+                    long d = (int)ReadOp32(0);
+                    if (d == 0) throw DivideError("divide by zero");
+                    var n = (long)(((ulong)Registers.EDX << 32) | Registers.EAX);
+                    // long.MinValue / -1 overflows long itself (.NET throws OverflowException); it is also #DE on x86
+                    if (n == long.MinValue && d == -1) throw DivideError("quotient overflow");
+                    var q = n / d;
+                    if (q < int.MinValue || q > int.MaxValue) throw DivideError("quotient overflow");
+                    Registers.EAX = (uint)q;
+                    Registers.EDX = (uint)(n % d);
                     break;
+                }
             }
         }
 

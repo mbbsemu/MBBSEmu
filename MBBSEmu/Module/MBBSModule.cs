@@ -59,6 +59,40 @@ namespace MBBSEmu.Module
         private int _executionDepth;
 
         /// <summary>
+        ///     32-bit execution units currently running, innermost last. A nested Execute32 (a callback made while an
+        ///     import is being serviced) starts its stack below the innermost unit's live ESP so it can't overlap the
+        ///     caller's frames, however deep they are.
+        /// </summary>
+        private readonly List<ExecutionUnit> _activeExecutionUnits32 = new();
+
+        /// <summary>
+        ///     Gap left below the caller's ESP before a nested 32-bit call's stack starts
+        /// </summary>
+        private const uint NestedStackGap = 0x100;
+
+        /// <summary>
+        ///     Minimum stack a nested 32-bit call is given before it's refused as stack exhaustion
+        /// </summary>
+        private const uint MinimumNestedStack = 0x10000;
+
+        /// <summary>
+        ///     Initial stack top for a 32-bit execution: STACK_TOP for an outermost call, otherwise just below the
+        ///     calling execution unit's live ESP (16-byte aligned). Throws when that leaves less than MinimumNestedStack.
+        /// </summary>
+        internal static uint GetExecute32StackTop(uint? callerEsp, int depth)
+        {
+            if (callerEsp == null)
+                return Flat32MemoryCore.STACK_TOP;
+
+            var esp = callerEsp.Value;
+            if (esp < Flat32MemoryCore.STACK_LIMIT + NestedStackGap + MinimumNestedStack || esp > Flat32MemoryCore.STACK_END)
+                throw new InsufficientExecutionStackException(
+                    $"32-bit stack exhausted by nested calls (depth {depth}, caller ESP 0x{esp:X8})");
+
+            return (esp - NestedStackGap) & ~0xFu;
+        }
+
+        /// <summary>
         ///     The unique name of the module (same as the DLL name)
         /// </summary>
         public readonly string ModuleIdentifier;
@@ -416,8 +450,20 @@ namespace MBBSEmu.Module
                     executionUnit = new ExecutionUnit(Memory, _clock, _fileUtility, ExportedModuleDictionary, _logger, ModulePath, Win32Bridge);
                 }
 
-                var stackTop = Flat32MemoryCore.STACK_TOP - (uint)(depth * 0x20000);
-                var resultRegisters = executionUnit.Execute32(entryVa, channelNumber, bypassSetState, initialStackValues32, stackTop);
+                var stackTop = GetExecute32StackTop(
+                    _activeExecutionUnits32.Count > 0 ? _activeExecutionUnits32[^1].ModuleCpuRegisters.ESP : null, depth);
+
+                _activeExecutionUnits32.Add(executionUnit);
+                ICpuRegisters resultRegisters;
+                try
+                {
+                    resultRegisters = executionUnit.Execute32(entryVa, channelNumber, bypassSetState, initialStackValues32, stackTop);
+                }
+                finally
+                {
+                    _activeExecutionUnits32.RemoveAt(_activeExecutionUnits32.Count - 1);
+                }
+
                 ExecutionUnits.Enqueue(executionUnit);
                 return resultRegisters;
             }

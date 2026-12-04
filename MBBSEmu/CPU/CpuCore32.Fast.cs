@@ -677,8 +677,13 @@ namespace MBBSEmu.CPU
                             }
                             else
                             {
-                                g[4] += 4;
-                                mem.SetDWord32(Ea32(c, ref p, g, modrm), v32);
+                                // ESP is only committed once the store has succeeded
+                                var esp = g[4];
+                                g[4] = esp + 4;
+                                ea = Ea32(c, ref p, g, modrm);
+                                g[4] = esp;
+                                mem.SetDWord32(ea, v32);
+                                g[4] = esp + 4;
                             }
                             break;
                         case 0x8D: // LEA r32, m
