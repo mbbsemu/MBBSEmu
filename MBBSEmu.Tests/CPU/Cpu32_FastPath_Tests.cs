@@ -66,8 +66,16 @@ namespace MBBSEmu.Tests.CPU
         private static string State(Machine m)
         {
             var r = m.Cpu.Registers;
+            Span<byte> buf = stackalloc byte[10];
+            var fpu = new System.Text.StringBuilder();
+            for (var i = 0; i < 8; i++)
+            {
+                m.Cpu.FpuStack[i].ToBytes(buf);
+                fpu.Append(Convert.ToHexString(buf)).Append(' ');
+            }
             return $"EAX={r.EAX:X8} ECX={r.ECX:X8} EDX={r.EDX:X8} EBX={r.EBX:X8} ESP={r.ESP:X8} EBP={r.EBP:X8} " +
-                   $"ESI={r.ESI:X8} EDI={r.EDI:X8} EIP={r.EIP:X8} EF={r.EF() & 0x8D5:X4} Halt={r.Halt} N={m.Cpu.InstructionCounter}";
+                   $"ESI={r.ESI:X8} EDI={r.EDI:X8} EIP={r.EIP:X8} EF={r.EF() & 0x8D5:X4} Halt={r.Halt} N={m.Cpu.InstructionCounter}\n" +
+                   $"   FSW={r.Fpu.StatusWord:X4} FCW={r.Fpu.ControlWord:X4} ST[]={fpu}";
         }
 
         private static AssemblerMemoryOperand Mem(Random rnd, Func<AssemblerMemoryOperandFactory> size)
@@ -86,6 +94,112 @@ namespace MBBSEmu.Tests.CPU
         private static AssemblerMemoryOperand M8(Random rnd) => Mem(rnd, () => __byte_ptr);
 
         private static T Pick<T>(Random rnd, IReadOnlyList<T> items) => items[rnd.Next(items.Count)];
+
+        private static readonly AssemblerRegisterST[] St = { st0, st1, st2, st3, st4, st5, st6, st7 };
+
+        /// <summary>
+        ///     Emits one random x87 instruction (fast-path forms, plus a few that must fall back)
+        /// </summary>
+        private static void EmitX87(Assembler a, Random rnd)
+        {
+            var sti = St[rnd.Next(8)];
+            var kind = rnd.Next(6); // add sub subr mul div divr
+            switch (rnd.Next(24))
+            {
+                case 0: case 1: a.fld(M32(rnd)); break;
+                case 2: case 3: a.fld(Mem(rnd, () => __qword_ptr)); break;
+                case 4: a.fld(sti); break;
+                case 5:
+                    switch (rnd.Next(3))
+                    {
+                        case 0: a.fild(M16(rnd)); break;
+                        case 1: a.fild(M32(rnd)); break;
+                        default: a.fild(Mem(rnd, () => __qword_ptr)); break;
+                    }
+                    break;
+                case 6: if (rnd.Next(2) == 0) a.fld1(); else a.fldz(); break;
+                case 7:
+                    switch (rnd.Next(4))
+                    {
+                        case 0: a.fst(M32(rnd)); break;
+                        case 1: a.fstp(M32(rnd)); break;
+                        case 2: a.fst(Mem(rnd, () => __qword_ptr)); break;
+                        default: a.fstp(Mem(rnd, () => __qword_ptr)); break;
+                    }
+                    break;
+                case 8: if (rnd.Next(2) == 0) a.fst(sti); else a.fstp(sti); break;
+                case 9:
+                    switch (rnd.Next(4))
+                    {
+                        case 0: a.fist(M32(rnd)); break;
+                        case 1: a.fistp(M32(rnd)); break;
+                        case 2: a.fistp(M16(rnd)); break;
+                        default: a.fistp(Mem(rnd, () => __qword_ptr)); break;
+                    }
+                    break;
+                case 10: case 11:
+                {
+                    var m = rnd.Next(2) == 0 ? M32(rnd) : Mem(rnd, () => __qword_ptr);
+                    switch (kind) { case 0: a.fadd(m); break; case 1: a.fsub(m); break; case 2: a.fsubr(m); break; case 3: a.fmul(m); break; case 4: a.fdiv(m); break; default: a.fdivr(m); break; }
+                    break;
+                }
+                case 12: // ST(0) = ST(0) op ST(i)
+                    switch (kind) { case 0: a.fadd(st0, sti); break; case 1: a.fsub(st0, sti); break; case 2: a.fsubr(st0, sti); break; case 3: a.fmul(st0, sti); break; case 4: a.fdiv(st0, sti); break; default: a.fdivr(st0, sti); break; }
+                    break;
+                case 13: // ST(i) = ST(i) op ST(0)
+                    switch (kind) { case 0: a.fadd(sti, st0); break; case 1: a.fsub(sti, st0); break; case 2: a.fsubr(sti, st0); break; case 3: a.fmul(sti, st0); break; case 4: a.fdiv(sti, st0); break; default: a.fdivr(sti, st0); break; }
+                    break;
+                case 14: // ...and pop
+                    switch (kind) { case 0: a.faddp(sti, st0); break; case 1: a.fsubp(sti, st0); break; case 2: a.fsubrp(sti, st0); break; case 3: a.fmulp(sti, st0); break; case 4: a.fdivp(sti, st0); break; default: a.fdivrp(sti, st0); break; }
+                    break;
+                case 15:
+                    switch (rnd.Next(5))
+                    {
+                        case 0: a.fcom(M32(rnd)); break;
+                        case 1: a.fcomp(Mem(rnd, () => __qword_ptr)); break;
+                        case 2: a.fcom(st0, sti); break;
+                        case 3: a.fcomp(st0, sti); break;
+                        default: a.fcompp(); break;
+                    }
+                    break;
+                case 16:
+                    switch (rnd.Next(4))
+                    {
+                        case 0: a.fcomi(st0, sti); break;
+                        case 1: a.fucomi(st0, sti); break;
+                        case 2: a.fcomip(st0, sti); break;
+                        default: a.fucomip(st0, sti); break;
+                    }
+                    break;
+                case 17: a.fxch(st0, sti); break;
+                case 18: if (rnd.Next(2) == 0) a.fchs(); else a.fabs(); break;
+                case 19: if (rnd.Next(2) == 0) a.fnstsw(ax); else a.fnstsw(M16(rnd)); break;
+                case 20:
+                {
+                    // Random rounding/precision control through FLDCW (exceptions stay masked), and FNSTCW
+                    var cw = (ushort)(0x003F | (rnd.Next(4) << 8) | (rnd.Next(4) << 10));
+                    var disp = 0x3E0 + rnd.Next(4) * 2;
+                    a.mov(eax, (uint)cw);
+                    a.mov(__dword_ptr[esi + disp], eax);
+                    a.fldcw(__word_ptr[esi + disp]);
+                    if (rnd.Next(2) == 0) a.fnstcw(M16(rnd));
+                    break;
+                }
+                case 21:
+                {
+                    var m = rnd.Next(2) == 0 ? M16(rnd) : M32(rnd);
+                    switch (rnd.Next(8))
+                    {
+                        case 0: a.fiadd(m); break; case 1: a.fisub(m); break; case 2: a.fisubr(m); break; case 3: a.fimul(m); break;
+                        case 4: a.fidiv(m); break; case 5: a.fidivr(m); break; case 6: a.ficom(m); break; default: a.ficomp(m); break;
+                    }
+                    break;
+                }
+                // ----- x87 the fast path hands to Tick -----
+                case 22: a.fsqrt(); break;
+                default: a.fld(Mem(rnd, () => __tword_ptr)); break;
+            }
+        }
 
         private static uint RandomImm(Random rnd) => rnd.Next(4) switch
         {
@@ -106,6 +220,12 @@ namespace MBBSEmu.Tests.CPU
             var s8 = Pick(rnd, Regs8);
             var aluOps = new Action<AssemblerRegister32, AssemblerRegister32>[] { a.add, a.or, a.adc, a.sbb, a.and, a.sub, a.xor, a.cmp };
             var alu = rnd.Next(8);
+
+            if (rnd.Next(4) == 0)
+            {
+                EmitX87(a, rnd);
+                return;
+            }
 
             switch (rnd.Next(46))
             {

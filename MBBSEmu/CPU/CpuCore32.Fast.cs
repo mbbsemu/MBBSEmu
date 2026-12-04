@@ -68,7 +68,8 @@ namespace MBBSEmu.CPU
             for (var op = 0xB0; op <= 0xBF; op++) t[op] = true; // MOV r, imm
             foreach (var op in new[] { 0x0F, 0x68, 0x69, 0x6A, 0x6B, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
                          0x8B, 0x8D, 0x8F, 0x90, 0x98, 0x99, 0xA0, 0xA1, 0xA2, 0xA3, 0xA8, 0xA9, 0xC0, 0xC1, 0xC2, 0xC3, 0xC6,
-                         0xC7, 0xC9, 0xD0, 0xD1, 0xD2, 0xD3, 0xE8, 0xE9, 0xEB, 0xF6, 0xF7, 0xFE, 0xFF })
+                         0xC7, 0xC9, 0xD0, 0xD1, 0xD2, 0xD3, 0xE8, 0xE9, 0xEB, 0xF6, 0xF7, 0xFE, 0xFF,
+                         0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF })
                 t[op] = true;
             return t;
         }
@@ -144,6 +145,221 @@ namespace MBBSEmu.CPU
             }
 
             return ea;
+        }
+
+        /// <summary>
+        ///     Physical FpuStack index of ST(i)
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int St(int i) => (Registers.Fpu.GetStackTop() - i) & 7;
+
+        /// <summary>
+        ///     Maps the ModR/M reg field of a D8/DC memory or D8 register arithmetic form to an FpuArith kind
+        ///     (0=add, 1=sub, 2=subr, 3=mul, 4=div, 5=divr); 2 and 3 (FCOM/FCOMP) return -1
+        /// </summary>
+        private static readonly int[] X87ArithKind = { 0, 3, -1, -1, 1, 2, 4, 5 };
+
+        /// <summary>
+        ///     DC/DE register forms (ST(i) = ST(i) op ST(0)) swap SUB/SUBR and DIV/DIVR relative to D8
+        /// </summary>
+        private static readonly int[] X87ArithKindReversed = { 0, 3, -1, -1, 2, 1, 5, 4 };
+
+        /// <summary>
+        ///     Executes one x87 instruction (opcode D8-DF at c[0], p = 1) for the forms compilers commonly emit: loads and
+        ///     stores of float/double/int16/32/64, arithmetic with float, double, int16 and int32 memory operands and
+        ///     with register operands (and the -P forms), FICOM/FICOMP,
+        ///     FCOM/FCOMP/FCOMPP/FCOMI/FUCOMI(P), FXCH, FCHS, FABS, FLD1, FLDZ, FLDCW, FNSTCW and FNSTSW.
+        ///     Returns false, without changing any state, for anything else so Tick handles it.
+        ///     Semantics come from the helpers Tick uses (FpuPush, FpuArith, FpuCompare, FpuStore*).
+        /// </summary>
+        private bool ExecX87(byte* c, ref int p, uint* g, byte op)
+        {
+            var modrm = c[p];
+            var sub = (modrm >> 3) & 7;
+            var mem = _memory;
+
+            if (modrm < 0xC0)
+            {
+                switch (op)
+                {
+                    case 0xD8: // arith m32
+                    case 0xDC: // arith m64
+                    case 0xDA: // integer arith m32 (FIADD, FIMUL, FICOM, FICOMP, FISUB, FISUBR, FIDIV, FIDIVR)
+                    case 0xDE: // integer arith m16
+                        break;
+                    case 0xD9: // FLD m32, FST m32, FSTP m32, FLDCW, FNSTCW
+                        if (sub != 0 && sub != 2 && sub != 3 && sub != 5 && sub != 7) return false;
+                        break;
+                    case 0xDB: // FILD m32, FIST m32, FISTP m32
+                        if (sub != 0 && sub != 2 && sub != 3) return false;
+                        break;
+                    case 0xDD: // FLD m64, FST m64, FSTP m64, FNSTSW m16
+                        if (sub != 0 && sub != 2 && sub != 3 && sub != 7) return false;
+                        break;
+                    case 0xDF: // FILD m16, FISTP m16, FILD m64, FISTP m64
+                        if (sub != 0 && sub != 3 && sub != 5 && sub != 7) return false;
+                        break;
+                    default:
+                        return false;
+                }
+
+                p++;
+                var ea = Ea32(c, ref p, g, modrm);
+                switch (op)
+                {
+                    case 0xD8:
+                    case 0xDC:
+                    case 0xDA:
+                    case 0xDE:
+                    {
+                        var b = op switch
+                        {
+                            0xD8 => Float80.FromSingle(mem.GetDWord32(ea), out _),
+                            0xDC => Float80.FromDouble(mem.GetQWord32(ea), out _),
+                            0xDA => Float80.FromInt64((int)mem.GetDWord32(ea)),
+                            _ => Float80.FromInt64((short)mem.GetWord32(ea))
+                        };
+                        var st0 = St(0);
+                        if (sub == 2 || sub == 3)
+                            FpuCompare(FpuStack[st0], b, sub == 3 ? 1 : 0, setEflags: false);
+                        else
+                            FpuArith(X87ArithKind[sub], st0, FpuStack[st0], b);
+                        return true;
+                    }
+                    case 0xD9:
+                        switch (sub)
+                        {
+                            case 0: FpuPush(Float80.FromSingle(mem.GetDWord32(ea), out _)); break;
+                            case 2: FpuStoreSingle(ea, FpuStack[St(0)]); break;
+                            case 3: FpuStoreSingle(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
+                            case 5: Registers.Fpu.ControlWord = mem.GetWord32(ea); break;
+                            default: mem.SetWord32(ea, Registers.Fpu.ControlWord); break;
+                        }
+                        return true;
+                    case 0xDB:
+                        switch (sub)
+                        {
+                            case 0: FpuPush(Float80.FromInt64((int)mem.GetDWord32(ea))); break;
+                            case 2: FpuStoreInt32(ea, FpuStack[St(0)]); break;
+                            default: FpuStoreInt32(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
+                        }
+                        return true;
+                    case 0xDD:
+                        switch (sub)
+                        {
+                            case 0: FpuPush(Float80.FromDouble(mem.GetQWord32(ea), out _)); break;
+                            case 2: FpuStoreDouble(ea, FpuStack[St(0)]); break;
+                            case 3: FpuStoreDouble(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
+                            default: mem.SetWord32(ea, Registers.Fpu.StatusWord); break;
+                        }
+                        return true;
+                    default: // 0xDF
+                        switch (sub)
+                        {
+                            case 0: FpuPush(Float80.FromInt64((short)mem.GetWord32(ea))); break;
+                            case 3: FpuStoreInt16(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
+                            case 5: FpuPush(Float80.FromInt64((long)mem.GetQWord32(ea))); break;
+                            default: FpuStoreInt64(ea, FpuStack[St(0)]); Registers.Fpu.PopStackTop(); break;
+                        }
+                        return true;
+                }
+            }
+
+            // Register forms
+            var i = modrm & 7;
+            switch (op)
+            {
+                case 0xD8: // ST(0) = ST(0) op ST(i); FCOM/FCOMP ST(i)
+                {
+                    p++;
+                    var st0 = St(0);
+                    if (sub == 2 || sub == 3)
+                        FpuCompare(FpuStack[st0], FpuStack[St(i)], sub == 3 ? 1 : 0, setEflags: false);
+                    else
+                        FpuArith(X87ArithKind[sub], st0, FpuStack[st0], FpuStack[St(i)]);
+                    return true;
+                }
+                case 0xDC: // ST(i) = ST(i) op ST(0)
+                case 0xDE: // ...and pop; DE D9 = FCOMPP
+                {
+                    if (op == 0xDE && modrm == 0xD9)
+                    {
+                        p++;
+                        FpuCompare(FpuStack[St(0)], FpuStack[St(1)], 2, setEflags: false);
+                        return true;
+                    }
+                    if (sub == 2 || sub == 3)
+                        return false;
+                    p++;
+                    var sti = St(i);
+                    FpuArith(X87ArithKindReversed[sub], sti, FpuStack[sti], FpuStack[St(0)]);
+                    if (op == 0xDE)
+                        Registers.Fpu.PopStackTop();
+                    return true;
+                }
+                case 0xD9:
+                    switch (modrm)
+                    {
+                        case >= 0xC0 and <= 0xC7: // FLD ST(i)
+                        {
+                            p++;
+                            FpuPush(FpuStack[St(i)]);
+                            return true;
+                        }
+                        case >= 0xC8 and <= 0xCF: // FXCH ST(i)
+                        {
+                            p++;
+                            int a = St(0), b = St(i);
+                            (FpuStack[a], FpuStack[b]) = (FpuStack[b], FpuStack[a]);
+                            return true;
+                        }
+                        case 0xE0: // FCHS
+                        {
+                            p++;
+                            var st0 = St(0);
+                            FpuStack[st0] = FpuStack[st0].Negate();
+                            return true;
+                        }
+                        case 0xE1: // FABS
+                        {
+                            p++;
+                            var st0 = St(0);
+                            FpuStack[st0] = FpuStack[st0].Abs();
+                            return true;
+                        }
+                        case 0xE8: p++; FpuPush(Float80.One); return true;  // FLD1
+                        case 0xEE: p++; FpuPush(Float80.Zero); return true; // FLDZ
+                        default: return false;
+                    }
+                case 0xDD: // FST ST(i) / FSTP ST(i)
+                    if (sub != 2 && sub != 3)
+                        return false;
+                    p++;
+                    FpuStack[St(i)] = FpuStack[St(0)];
+                    if (sub == 3)
+                        Registers.Fpu.PopStackTop();
+                    return true;
+                case 0xDB: // FUCOMI / FCOMI ST, ST(i)
+                    if (sub != 5 && sub != 6)
+                        return false;
+                    p++;
+                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 0, setEflags: true);
+                    return true;
+                case 0xDF: // FNSTSW AX; FUCOMIP / FCOMIP ST, ST(i)
+                    if (modrm == 0xE0)
+                    {
+                        p++;
+                        *(ushort*)g = Registers.Fpu.StatusWord;
+                        return true;
+                    }
+                    if (sub != 5 && sub != 6)
+                        return false;
+                    p++;
+                    FpuCompare(FpuStack[St(0)], FpuStack[St(i)], 1, setEflags: true);
+                    return true;
+                default: // DA register forms (FCMOVcc, FUCOMPP)
+                    return false;
+            }
         }
 
         /// <summary>
@@ -740,6 +956,12 @@ namespace MBBSEmu.CPU
                             }
                             break;
                         }
+
+                        // ===== x87 =====
+                        case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+                            if (!ExecX87(c, ref p, g, op))
+                                goto Done;
+                            break;
 
                         // ===== Two-byte opcodes =====
                         case 0x0F:

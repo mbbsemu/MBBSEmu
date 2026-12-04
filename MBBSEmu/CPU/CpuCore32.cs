@@ -487,6 +487,14 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Fdivp: Op_FpuArith(4, pop: true); break;
                 case Mnemonic.Fdivr: Op_FpuArith(5, pop: false); break;
                 case Mnemonic.Fdivrp: Op_FpuArith(5, pop: true); break;
+                case Mnemonic.Fiadd: Op_FpuIntArith(0); break;
+                case Mnemonic.Fisub: Op_FpuIntArith(1); break;
+                case Mnemonic.Fisubr: Op_FpuIntArith(2); break;
+                case Mnemonic.Fimul: Op_FpuIntArith(3); break;
+                case Mnemonic.Fidiv: Op_FpuIntArith(4); break;
+                case Mnemonic.Fidivr: Op_FpuIntArith(5); break;
+                case Mnemonic.Ficom: FpuCompare(FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)], ReadFpuIntOperand(), 0, setEflags: false); break;
+                case Mnemonic.Ficomp: FpuCompare(FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)], ReadFpuIntOperand(), 1, setEflags: false); break;
                 case Mnemonic.Fchs:
                     var st0 = Registers.Fpu.GetStackPointer(Register.ST0);
                     FpuStack[st0] = FpuStack[st0].Negate();
@@ -2275,10 +2283,10 @@ namespace MBBSEmu.CPU
                 switch (_ins.MemorySize)
                 {
                     case MemorySize.Float32:
-                        _memory.SetDWord32(addr, st0.ToSingle(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+                        FpuStoreSingle(addr, st0);
                         break;
                     case MemorySize.Float64:
-                        _memory.SetQWord32(addr, st0.ToDouble(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+                        FpuStoreDouble(addr, st0);
                         break;
                     case MemorySize.Float80:
                         Span<byte> buf = stackalloc byte[10];
@@ -2297,13 +2305,13 @@ namespace MBBSEmu.CPU
             switch (_ins.MemorySize)
             {
                 case MemorySize.Int16:
-                    _memory.SetWord32(addr, (ushort)st0.ToInt16(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+                    FpuStoreInt16(addr, st0);
                     break;
                 case MemorySize.Int32:
-                    _memory.SetDWord32(addr, (uint)st0.ToInt32(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+                    FpuStoreInt32(addr, st0);
                     break;
                 case MemorySize.Int64:
-                    _memory.SetQWord32(addr, (ulong)st0.ToInt64(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+                    FpuStoreInt64(addr, st0);
                     break;
             }
             if (pop) Registers.Fpu.PopStackTop();
@@ -2332,6 +2340,37 @@ namespace MBBSEmu.CPU
                 b = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
             }
 
+            FpuArith(kind, dstIdx, a, b);
+            if (pop) Registers.Fpu.PopStackTop();
+        }
+
+        /// <summary>
+        ///     Reads the 16- or 32-bit integer memory operand of FIADD/FISUB/FIMUL/FIDIV/FICOM etc. (exact)
+        /// </summary>
+        private Float80 ReadFpuIntOperand()
+        {
+            var addr = GetEffectiveAddress();
+            return _ins.MemorySize == MemorySize.Int16
+                ? Float80.FromInt64((short)_memory.GetWord32(addr))
+                : Float80.FromInt64((int)_memory.GetDWord32(addr));
+        }
+
+        /// <summary>
+        ///     FIADD/FISUB/FISUBR/FIMUL/FIDIV/FIDIVR m16/m32: ST(0) = ST(0) op integer
+        /// </summary>
+        private void Op_FpuIntArith(int kind)
+        {
+            var st0 = Registers.Fpu.GetStackPointer(Register.ST0);
+            FpuArith(kind, st0, FpuStack[st0], ReadFpuIntOperand());
+        }
+
+        // *** x87 helpers shared by Tick and ExecuteFast (operands already resolved) ***
+
+        /// <summary>
+        ///     FpuStack[dstIdx] = a op b, where kind is 0=add, 1=sub (a-b), 2=subr (b-a), 3=mul, 4=div (a/b), 5=divr (b/a)
+        /// </summary>
+        private void FpuArith(int kind, int dstIdx, Float80 a, Float80 b)
+        {
             FpuStack[dstIdx] = kind switch
             {
                 0 => Float80.Add(a, b, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
@@ -2342,14 +2381,13 @@ namespace MBBSEmu.CPU
                 5 => Float80.Divide(b, a, Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord),
                 _ => throw new ArgumentOutOfRangeException(nameof(kind))
             };
-            if (pop) Registers.Fpu.PopStackTop();
         }
 
-        private void Op_Fcom(int popCount, bool setEflags)
+        /// <summary>
+        ///     Compares ST0 (a) with b, setting C0/C2/C3 (and ZF/PF/CF for FCOMI/FUCOMI), then pops popCount times
+        /// </summary>
+        private void FpuCompare(Float80 a, Float80 b, int popCount, bool setEflags)
         {
-            var a = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
-            var b = _ins.OpCount > 0 ? ReadFpuOperand(_ins.OpCount == 2 ? 1 : 0)
-                                     : FpuStack[Registers.Fpu.GetStackPointer(Register.ST1)];
             Float80.Compare(a, b, ref Registers.Fpu.StatusWord);
             if (setEflags)
             {
@@ -2360,6 +2398,29 @@ namespace MBBSEmu.CPU
             }
             for (var i = 0; i < popCount; i++)
                 Registers.Fpu.PopStackTop();
+        }
+
+        private void FpuStoreSingle(uint addr, Float80 v) =>
+            _memory.SetDWord32(addr, v.ToSingle(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+
+        private void FpuStoreDouble(uint addr, Float80 v) =>
+            _memory.SetQWord32(addr, v.ToDouble(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+
+        private void FpuStoreInt16(uint addr, Float80 v) =>
+            _memory.SetWord32(addr, (ushort)v.ToInt16(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+
+        private void FpuStoreInt32(uint addr, Float80 v) =>
+            _memory.SetDWord32(addr, (uint)v.ToInt32(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+
+        private void FpuStoreInt64(uint addr, Float80 v) =>
+            _memory.SetQWord32(addr, (ulong)v.ToInt64(Registers.Fpu.ControlWord, ref Registers.Fpu.StatusWord));
+
+        private void Op_Fcom(int popCount, bool setEflags)
+        {
+            var a = FpuStack[Registers.Fpu.GetStackPointer(Register.ST0)];
+            var b = _ins.OpCount > 0 ? ReadFpuOperand(_ins.OpCount == 2 ? 1 : 0)
+                                     : FpuStack[Registers.Fpu.GetStackPointer(Register.ST1)];
+            FpuCompare(a, b, popCount, setEflags);
         }
     }
 }
