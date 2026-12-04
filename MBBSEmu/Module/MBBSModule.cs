@@ -4,6 +4,7 @@ using MBBSEmu.Disassembler;
 using MBBSEmu.DOS.Structs;
 using MBBSEmu.HostProcess.ExecutionUnits;
 using MBBSEmu.HostProcess.ExportedModules;
+using MBBSEmu.HostProcess.ExportedModules.Win32;
 using MBBSEmu.IO;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
@@ -39,6 +40,23 @@ namespace MBBSEmu.Module
         public IMemoryCore Memory;
 
         public ProtectedModeMemoryCore ProtectedMemory;
+
+        /// <summary>
+        ///     32-bit flat memory core (non-null when Is32Bit is true)
+        /// </summary>
+        public Flat32MemoryCore FlatMemory;
+
+        /// <summary>
+        ///     Win32 / Worldgroup 32-bit import bridge (non-null when Is32Bit is true)
+        /// </summary>
+        public Win32ExportBridge Win32Bridge;
+
+        /// <summary>
+        ///     True when this module's main DLL is a 32-bit Windows PE32 binary
+        /// </summary>
+        public bool Is32Bit => MainModuleDll?.Is32Bit == true;
+
+        private int _executionDepth;
 
         /// <summary>
         ///     The unique name of the module (same as the DLL name)
@@ -211,16 +229,25 @@ namespace MBBSEmu.Module
             ExportedModuleDictionary = new Dictionary<ushort, IExportedModule>(6);
             ExecutionUnits = new Queue<ExecutionUnit>(2);
 
-            Memory = memoryCore ?? new ProtectedModeMemoryCore(logger);
-            ProtectedMemory = (ProtectedModeMemoryCore)Memory;
+            if (Is32Bit)
+            {
+                FlatMemory = new Flat32MemoryCore(logger);
+                Memory = FlatMemory;
+                ProtectedMemory = null;
+            }
+            else
+            {
+                Memory = memoryCore ?? new ProtectedModeMemoryCore(logger);
+                ProtectedMemory = (ProtectedModeMemoryCore)Memory;
 
-            //Declare PSP Segment
-            var psp = new PSPStruct { NextSegOffset = 0x9FFF, EnvSeg = 0xFFFF };
-            ProtectedMemory.AddSegment(0x4000);
-            Memory.SetArray(0x4000, 0, psp.Data);
+                //Declare PSP Segment
+                var psp = new PSPStruct { NextSegOffset = 0x9FFF, EnvSeg = 0xFFFF };
+                ProtectedMemory.AddSegment(0x4000);
+                Memory.SetArray(0x4000, 0, psp.Data);
 
-            Memory.AllocateVariable("Int21h-PSP", sizeof(ushort));
-            Memory.SetWord("Int21h-PSP", 0x4000);
+                Memory.AllocateVariable("Int21h-PSP", sizeof(ushort));
+                Memory.SetWord("Int21h-PSP", 0x4000);
+            }
 
             //Find _INIT_ values if any
             foreach (var dll in ModuleDlls)
@@ -231,6 +258,10 @@ namespace MBBSEmu.Module
                     dll.EntryPoints["_INIT_"] = null;
                     return;
                 }
+
+                // 32-bit PE32 _INIT_ entry point is resolved after MapPEImage() sets LoadedImageBase
+                if (dll.Is32Bit)
+                    continue;
 
                 //Setup _INIT_ Entrypoint
                 FarPtr initEntryPointPointer;
@@ -289,6 +320,18 @@ namespace MBBSEmu.Module
         public ICpuRegisters Execute(FarPtr entryPoint, ushort channelNumber, bool simulateCallFar = false, bool bypassSetState = false,
             Queue<ushort> initialStackValues = null, ushort initialStackPointer = CpuCore.STACK_BASE)
         {
+            if (Is32Bit)
+            {
+                Queue<uint> args32 = null;
+                if (initialStackValues != null && initialStackValues.Count > 0)
+                {
+                    args32 = new Queue<uint>(initialStackValues.Count);
+                    while (initialStackValues.TryDequeue(out var v))
+                        args32.Enqueue(v);
+                }
+                return Execute32(entryPoint, channelNumber, bypassSetState, args32);
+            }
+
             ICpuRegisters resultRegisters = null;
             ExecutionUnit executionUnit = null;
             try
@@ -341,6 +384,62 @@ namespace MBBSEmu.Module
         }
 
         /// <summary>
+        ///     Executes a 32-bit PE32 routine at the given flat address (encoded in FarPtr)
+        ///     with optional 32-bit stack arguments (pushed in queue order: rightmost arg first for cdecl/stdcall).
+        /// </summary>
+        public ICpuRegisters Execute32(FarPtr entryPoint, ushort channelNumber, bool bypassSetState = false,
+            Queue<uint> initialStackValues32 = null)
+        {
+            ExecutionUnit executionUnit = null;
+            var depth = _executionDepth++;
+            try
+            {
+                var entryVa = entryPoint.ToUInt32();
+                for (ushort i = 0; i < ModuleDlls.Count; i++)
+                {
+                    var dll = ModuleDlls[i];
+                    if (dll.PeFile != null &&
+                        entryVa >= dll.PeFile.LoadedImageBase &&
+                        entryVa < dll.PeFile.LoadedImageBase + dll.PeFile.SizeOfImage)
+                    {
+                        foreach (var (_, value) in ExportedModuleDictionary)
+                            ((ExportedModuleBase)value).ModuleDll = i;
+                        break;
+                    }
+                }
+
+                if (!ExecutionUnits.TryDequeue(out executionUnit))
+                {
+                    _logger.Debug($"({ModuleIdentifier}) Exhausted execution Units, creating additional");
+                    executionUnit = new ExecutionUnit(Memory, _clock, _fileUtility, ExportedModuleDictionary, _logger, ModulePath, Win32Bridge);
+                }
+
+                var stackTop = Flat32MemoryCore.STACK_TOP - (uint)(depth * 0x20000);
+                var resultRegisters = executionUnit.Execute32(entryVa, channelNumber, bypassSetState, initialStackValues32, stackTop);
+                ExecutionUnits.Enqueue(executionUnit);
+                return resultRegisters;
+            }
+            catch (Exception e)
+            {
+                ModuleConfig.ModuleEnabled = false;
+                var registers = executionUnit?.ModuleCpuRegisters;
+                var crashReport = new CrashReport(this, registers, e);
+                var fileName = crashReport.Save();
+
+                _messagingCenter?.Send(this, EnumMessageEvent.DisableModule, ModuleIdentifier);
+
+                _logger.Error($"({ModuleIdentifier}) CRASH: {e.Message}");
+                _logger.Error($"Crash log saved to: {fileName}");
+
+                return new CpuRegisters { EAX = 1, Halt = true };
+            }
+            finally
+            {
+                _executionDepth--;
+            }
+        }
+
+        /// <summary>
         ///     Loads the specified DLL, and then inspects that DLLs Module Reference Table to import any additional
         ///     references it might require recursively.
         /// </summary>
@@ -351,6 +450,29 @@ namespace MBBSEmu.Module
             if (!requiredDll.Load(dllToLoad, ModulePath, ModuleConfig.Patches))
             {
                 _logger.Error($"Unable to load {dllToLoad}");
+                return;
+            }
+
+            if (requiredDll.Is32Bit)
+            {
+                ModuleDlls.Add(requiredDll);
+                _logger.Info($"Loaded 32-bit PE32 DLL {dllToLoad}");
+
+                foreach (var importMod in requiredDll.PeFile.Imports)
+                {
+                    var importDllName = importMod.DllName;
+                    var upper = importDllName.ToUpperInvariant();
+                    if (IsSystemOrHostPe32Dll(upper))
+                        continue;
+
+                    var baseName = Path.GetFileNameWithoutExtension(importDllName);
+                    if (ModuleDlls.All(x => !string.Equals(Path.GetFileNameWithoutExtension(x.FileName), baseName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var found = _fileUtility.FindFile(ModulePath, $"{baseName}.DLL");
+                        if (File.Exists(Path.Combine(ModulePath, found)))
+                            LoadModuleDll(baseName);
+                    }
+                }
                 return;
             }
 
@@ -368,6 +490,20 @@ namespace MBBSEmu.Module
                     LoadModuleDll(import);
             }
         }
+
+        private static bool IsSystemOrHostPe32Dll(string upperDllName) =>
+            upperDllName == "WGSERVER.EXE" ||
+            upperDllName == "GALGSBL.DLL" ||
+            upperDllName == "KERNEL32.DLL" ||
+            upperDllName == "USER32.DLL" ||
+            upperDllName == "ADVAPI32.DLL" ||
+            upperDllName == "NTDLL.DLL" ||
+            upperDllName == "WS2_32.DLL" ||
+            upperDllName == "WSOCK32.DLL" ||
+            upperDllName.StartsWith("VCRUNTIME", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("API-MS-WIN-", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("UCRTBASE", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("MSVC", StringComparison.Ordinal);
 
         /// <summary>
         ///     Returns a list of each Class which Implements IExportedModule

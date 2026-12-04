@@ -38,7 +38,10 @@ namespace MBBSEmu.CPU
         public ushort ES { get => Registers.ES; set => Registers.ES = value; }
         public ushort SS { get => Registers.SS; set => Registers.SS = value; }
         public ushort CS { get => Registers.CS; set => Registers.CS = value; }
+        public uint EIP { get => Registers.EIP; set => Registers.EIP = value; }
         public ushort IP { get => Registers.IP; set => Registers.IP = value; }
+        public ushort FS { get => Registers.FS; set => Registers.FS = value; }
+        public ushort GS { get => Registers.GS; set => Registers.GS = value; }
         public ushort F { get => Registers.F(); set => Registers.SetF(value); }
 
         public bool CarryFlag { get => Registers.CarryFlag; set => Registers.CarryFlag = value; }
@@ -53,15 +56,15 @@ namespace MBBSEmu.CPU
 
         public void Zero() => Registers.Zero();
 
-        public void SetPointer(FarPtr ptr)
+        public virtual void SetPointer(FarPtr ptr)
         {
             Registers.DX = ptr.Segment;
             Registers.AX = ptr.Offset;
         }
 
-        public FarPtr GetPointer() => new FarPtr(Registers.DX, Registers.AX);
+        public virtual FarPtr GetPointer() => new FarPtr(Registers.DX, Registers.AX);
 
-        public int GetLong() => (Registers.DX << 16) | Registers.AX;
+        public virtual int GetLong() => (Registers.DX << 16) | Registers.AX;
 
         public void FromRegs(ReadOnlySpan<byte> regs) => Registers.FromRegs(regs);
         public ReadOnlySpan<byte> ToRegs() => Registers.ToRegs();

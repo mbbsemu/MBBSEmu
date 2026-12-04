@@ -224,29 +224,35 @@ namespace MBBSEmu.CPU
         [FieldOffset(38)]
         public ushort CS;
         [FieldOffset(40)]
+        public uint EIP;
+        [FieldOffset(40)]
         public ushort IP;
 
-        [FieldOffset(42)]
-        public bool CarryFlag;
-        [FieldOffset(43)]
-        public bool SignFlag;
         [FieldOffset(44)]
-        public bool OverflowFlag;
+        public bool CarryFlag;
         [FieldOffset(45)]
-        public bool ZeroFlag;
+        public bool SignFlag;
         [FieldOffset(46)]
-        public bool DirectionFlag;
+        public bool OverflowFlag;
         [FieldOffset(47)]
-        public bool AuxiliaryCarryFlag;
+        public bool ZeroFlag;
         [FieldOffset(48)]
-        public bool InterruptFlag;
+        public bool DirectionFlag;
         [FieldOffset(49)]
+        public bool AuxiliaryCarryFlag;
+        [FieldOffset(50)]
+        public bool InterruptFlag;
+        [FieldOffset(51)]
         public bool Halt;
 
-        [FieldOffset(50)]
+        [FieldOffset(52)]
         public FpuRegistersStruct Fpu;
-        [FieldOffset(54)]
+        [FieldOffset(56)]
         public bool ParityFlag;
+        [FieldOffset(58)]
+        public ushort FS;
+        [FieldOffset(60)]
+        public ushort GS;
 
         public ushort F()
         {
@@ -326,6 +332,7 @@ namespace MBBSEmu.CPU
                 Register.EBP => EBP,
                 Register.EDI => EDI,
                 Register.ESI => ESI,
+                Register.EIP => EIP,
                 _ => throw new ArgumentOutOfRangeException(nameof(register), register, null)
             };
         }
@@ -490,11 +497,13 @@ namespace MBBSEmu.CPU
             EDI = 0;
             ESP = 0;
             EBP = 0;
-            IP = 0;
+            EIP = 0;
             CS = 0;
             DS = 0;
             ES = 0;
             SS = 0;
+            FS = 0;
+            GS = 0;
             Fpu.ControlWord = 0x37F;
             Fpu.StatusWord = 0;
             Fpu.SetStackTop(7);

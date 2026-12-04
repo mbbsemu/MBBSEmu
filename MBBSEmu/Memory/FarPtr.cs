@@ -73,6 +73,11 @@ namespace MBBSEmu.Memory
         /// <returns></returns>
         public uint ToUInt32() => (uint)((Segment << 16) | Offset);
 
+        /// <summary>
+        ///     Constructs a FarPtr from a 32-bit flat address (high 16 bits = Segment, low 16 bits = Offset)
+        /// </summary>
+        public static FarPtr FromUInt32(uint address) => new FarPtr((ushort)(address >> 16), (ushort)(address & 0xFFFF));
+
         public bool IsAligned(ushort alignment) => (Offset & (alignment - 1)) == 0;
 
         /// <summary>

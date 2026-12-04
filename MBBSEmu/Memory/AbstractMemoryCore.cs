@@ -135,7 +135,7 @@ namespace MBBSEmu.Memory
         /// <param name="offset"></param>
         /// <returns></returns>
         [MethodImpl(CompilerOptimizations)]
-        public byte GetByte(ushort segment, ushort offset) => VirtualToPhysical(segment, offset)[0];
+        public virtual byte GetByte(ushort segment, ushort offset) => VirtualToPhysical(segment, offset)[0];
 
         /// <summary>
         ///     Returns an unsigned word from the specified segment:offset
@@ -144,7 +144,7 @@ namespace MBBSEmu.Memory
         /// <param name="offset"></param>
         /// <returns></returns>
         [MethodImpl(CompilerOptimizations)]
-        public unsafe ushort GetWord(ushort segment, ushort offset)
+        public virtual unsafe ushort GetWord(ushort segment, ushort offset)
         {
             var span = VirtualToPhysical(segment, offset);
             if (span.Length == 1)
@@ -156,7 +156,7 @@ namespace MBBSEmu.Memory
         }
 
         [MethodImpl(CompilerOptimizations)]
-        public unsafe uint GetDWord(ushort segment, ushort offset)
+        public virtual unsafe uint GetDWord(ushort segment, ushort offset)
         {
             var span = VirtualToPhysical(segment, offset);
             if ((uint)(span.Length - 1) < 3)
@@ -175,12 +175,12 @@ namespace MBBSEmu.Memory
         /// <param name="count"></param>
         /// <returns></returns>
         [MethodImpl(CompilerOptimizations)]
-        public ReadOnlySpan<byte> GetArray(ushort segment, ushort offset, ushort count) =>
+        public virtual ReadOnlySpan<byte> GetArray(ushort segment, ushort offset, ushort count) =>
             VirtualToPhysical(segment, offset).Slice(0, count);
 
 
         [MethodImpl(CompilerOptimizations)]
-        public ReadOnlySpan<byte> GetString(ushort segment, ushort offset, bool stripNull = false)
+        public virtual ReadOnlySpan<byte> GetString(ushort segment, ushort offset, bool stripNull = false)
         {
             var segmentSpan = VirtualToPhysical(segment, offset);
             var nullTerminator = segmentSpan.IndexOf((byte)0);
@@ -197,7 +197,7 @@ namespace MBBSEmu.Memory
         /// <param name="offset"></param>
         /// <param name="value"></param>
         [MethodImpl(CompilerOptimizations)]
-        public void SetByte(ushort segment, ushort offset, byte value) => VirtualToPhysical(segment, offset)[0] = value;
+        public virtual void SetByte(ushort segment, ushort offset, byte value) => VirtualToPhysical(segment, offset)[0] = value;
 
         /// <summary>
         ///     Sets the specified word at the desired segment:offset
@@ -206,7 +206,7 @@ namespace MBBSEmu.Memory
         /// <param name="offset"></param>
         /// <param name="value"></param>
         [MethodImpl(CompilerOptimizations)]
-        public unsafe void SetWord(ushort segment, ushort offset, ushort value)
+        public virtual unsafe void SetWord(ushort segment, ushort offset, ushort value)
         {
             var span = VirtualToPhysical(segment, offset);
             if (span.Length == 1)
@@ -218,7 +218,7 @@ namespace MBBSEmu.Memory
         }
 
         [MethodImpl(CompilerOptimizations)]
-        public unsafe void SetDWord(ushort segment, ushort offset, uint value)
+        public virtual unsafe void SetDWord(ushort segment, ushort offset, uint value)
         {
             var span = VirtualToPhysical(segment, offset);
             if ((uint)(span.Length - 1) < 3)
@@ -230,7 +230,7 @@ namespace MBBSEmu.Memory
         }
 
         [MethodImpl(CompilerOptimizations)]
-        public void SetArray(ushort segment, ushort offset, ReadOnlySpan<byte> array)
+        public virtual void SetArray(ushort segment, ushort offset, ReadOnlySpan<byte> array)
         {
             var destinationSpan = VirtualToPhysical(segment, offset);
             array.CopyTo(destinationSpan);
@@ -243,7 +243,7 @@ namespace MBBSEmu.Memory
         /// <param name="offset"></param>
         /// <param name="count"></param>
         /// <param name="value"></param>
-        public void FillArray(ushort segment, ushort offset, int count, byte value)
+        public virtual void FillArray(ushort segment, ushort offset, int count, byte value)
         {
             VirtualToPhysical(segment, offset).Slice(0, count).Fill(value);
         }

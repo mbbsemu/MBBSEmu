@@ -61,6 +61,13 @@ namespace MBBSEmu.HostProcess.Structs
             set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 132, 2);
         }
 
+        public bool Is32Bit { get; }
+
+        private int KeyOffset => Is32Bit ? 136 : 134;
+        private int DataOffset => Is32Bit ? 140 : 138;
+        private int LastKnOffset => Is32Bit ? 144 : 142;
+        private int KeyLenOffset => Is32Bit ? 146 : 144;
+
         /// <summary>
         ///     key for searching, etc.
         /// </summary>
@@ -69,9 +76,9 @@ namespace MBBSEmu.HostProcess.Structs
             get
             {
                 ReadOnlySpan<byte> btvFileStructSpan = Data;
-                return new FarPtr(btvFileStructSpan.Slice(134, 4));
+                return new FarPtr(btvFileStructSpan.Slice(KeyOffset, 4));
             }
-            set => Array.Copy(value.Data, 0, Data, 134, 4);
+            set => Array.Copy(value.Data, 0, Data, KeyOffset, 4);
         }
 
         /// <summary>
@@ -82,9 +89,9 @@ namespace MBBSEmu.HostProcess.Structs
             get
             {
                 ReadOnlySpan<byte> btvFileStructSpan = Data;
-                return new FarPtr(btvFileStructSpan.Slice(138, 4));
+                return new FarPtr(btvFileStructSpan.Slice(DataOffset, 4));
             }
-            set => Array.Copy(value.Data, 0, Data, 138, 4);
+            set => Array.Copy(value.Data, 0, Data, DataOffset, 4);
         }
 
         /// <summary>
@@ -92,8 +99,8 @@ namespace MBBSEmu.HostProcess.Structs
         /// </summary>
         public ushort lastkn
         {
-            get => BitConverter.ToUInt16(Data, 142);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 142, 2);
+            get => BitConverter.ToUInt16(Data, LastKnOffset);
+            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, LastKnOffset, 2);
         }
 
         public void SetKeyLength(ushort key, ushort keyLength)
@@ -101,17 +108,25 @@ namespace MBBSEmu.HostProcess.Structs
             if (key >= MAX_KEYS)
                 throw new ArgumentException($"Max keys is {MAX_KEYS} but asked to set {key}.");
 
-            Array.Copy(BitConverter.GetBytes(keyLength), 0, Data, 144 + 2 * key, 2);
+            Array.Copy(BitConverter.GetBytes(keyLength), 0, Data, KeyLenOffset + 2 * key, 2);
         }
 
-        public readonly byte[] Data = new byte[192];
+        public readonly byte[] Data;
 
         public const ushort Size = 192;
+        public const ushort Size32 = 196;
 
-        public BtvFileStruct() { }
+        public static ushort GetSize(bool is32Bit) => is32Bit ? Size32 : Size;
 
-        public BtvFileStruct(ReadOnlySpan<byte> btvFileStruct)
+        public BtvFileStruct(bool is32Bit = false)
         {
+            Is32Bit = is32Bit;
+            Data = new byte[GetSize(is32Bit)];
+        }
+
+        public BtvFileStruct(ReadOnlySpan<byte> btvFileStruct, bool is32Bit = false)
+        {
+            Is32Bit = is32Bit;
             Data = btvFileStruct.ToArray();
         }
 

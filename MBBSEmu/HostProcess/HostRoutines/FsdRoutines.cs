@@ -155,8 +155,9 @@ namespace MBBSEmu.HostProcess.HostRoutines
         private FsdscbStruct GetFsdscbStruct(SessionBase session)
         {
             //Get fsdscb Struct for this channel
+            var is32Bit = session.CurrentModule.Is32Bit;
             var fsdscbPointer = session.CurrentModule.Memory.GetVariablePointer($"FSD-Fsdscb-{session.Channel}");
-            return new FsdscbStruct(session.CurrentModule.Memory.GetArray(fsdscbPointer, FsdscbStruct.Size));
+            return new FsdscbStruct(session.CurrentModule.Memory.GetArray(fsdscbPointer, FsdscbStruct.GetSize(is32Bit)), is32Bit);
         }
 
         /// <summary>
@@ -200,9 +201,12 @@ namespace MBBSEmu.HostProcess.HostRoutines
             fsdscbStruct.xitkey = _userInput;
             SaveFsdscbStruct(session, fsdscbStruct);
 
-            var result = session.CurrentModule.Execute(fsdscbStruct.fldvfy, session.Channel, true, false,
-                new Queue<ushort>(new List<ushort> { currentAnswerPointer.Segment, currentAnswerPointer.Offset, (ushort)fieldStatus.SelectedOrdinal }),
-                0xF200); //2k from stack base of 0xFFFF, should be enough to not overlap with the existing program execution
+            var result = session.CurrentModule.Is32Bit
+                ? session.CurrentModule.Execute32(fsdscbStruct.fldvfy, session.Channel, false,
+                    new Queue<uint>(new uint[] { currentAnswerPointer.ToUInt32(), (uint)fieldStatus.SelectedOrdinal }))
+                : session.CurrentModule.Execute(fsdscbStruct.fldvfy, session.Channel, true, false,
+                    new Queue<ushort>(new List<ushort> { currentAnswerPointer.Segment, currentAnswerPointer.Offset, (ushort)fieldStatus.SelectedOrdinal }),
+                    0xF200); //2k from stack base of 0xFFFF, should be enough to not overlap with the existing program execution
 
             //Get Latest Struct
             fsdscbStruct = GetFsdscbStruct(session);
@@ -759,9 +763,12 @@ namespace MBBSEmu.HostProcess.HostRoutines
             }
 
             //Invoke When Done Routine
-            var _ = session.CurrentModule.Execute(fsdWhenDoneRoutine, session.Channel, true, false,
-                new Queue<ushort>(new List<ushort> { resultCode }),
-                0xF100); //3k from stack base of 0xFFFF, should be enough to not overlap with the existing program execution
+            var _ = session.CurrentModule.Is32Bit
+                ? session.CurrentModule.Execute32(fsdWhenDoneRoutine, session.Channel, false,
+                    new Queue<uint>(new uint[] { resultCode }))
+                : session.CurrentModule.Execute(fsdWhenDoneRoutine, session.Channel, true, false,
+                    new Queue<ushort>(new List<ushort> { resultCode }),
+                    0xF100); //3k from stack base of 0xFFFF, should be enough to not overlap with the existing program execution
 
             //Invokes STT on exit
             session.SessionState = EnumSessionState.InModule;

@@ -15,19 +15,27 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private readonly IMemoryCore _memory;
         private readonly ushort _dataSegment;
         private FarPtr _position;
+        private uint _position32;
+        public bool Is32Bit { get; }
 
         /// <param name="memory">Module memory</param>
         /// <param name="firstArgument">Address of the first variable argument (stack or va_list)</param>
         /// <param name="dataSegment">Segment used for near (N) pointer arguments</param>
-        public PrintfArgumentReader(IMemoryCore memory, FarPtr firstArgument, ushort dataSegment)
+        /// <param name="is32Bit">True when reading 32-bit cdecl / Win32 stack arguments (int = 4 bytes, flat pointers)</param>
+        public PrintfArgumentReader(IMemoryCore memory, FarPtr firstArgument, ushort dataSegment, bool is32Bit = false)
         {
             _memory = memory;
             _position = new FarPtr(firstArgument.Segment, firstArgument.Offset);
+            _position32 = firstArgument.ToUInt32();
             _dataSegment = dataSegment;
+            Is32Bit = is32Bit;
         }
 
         public ushort NextWord()
         {
+            if (Is32Bit)
+                return (ushort)NextDWord();
+
             var value = _memory.GetWord(_position);
             _position += 2;
             return value;
@@ -35,20 +43,41 @@ namespace MBBSEmu.HostProcess.ExportedModules
 
         public uint NextDWord()
         {
+            if (Is32Bit)
+            {
+                var value = _memory.GetDWord(FarPtr.FromUInt32(_position32));
+                _position32 += 4;
+                return value;
+            }
+
             var low = NextWord();
             var high = NextWord();
             return (uint)high << 16 | low;
         }
 
+        public int NextInt() => Is32Bit ? (int)NextDWord() : (short)NextWord();
+
+        public uint NextUInt() => Is32Bit ? NextDWord() : NextWord();
+
         public double NextDouble()
         {
-            var value = BitConverter.ToDouble(_memory.GetArray(_position, 8));
+            if (Is32Bit)
+            {
+                var value = BitConverter.ToDouble(_memory.GetArray(FarPtr.FromUInt32(_position32), 8));
+                _position32 += 8;
+                return value;
+            }
+
+            var val = BitConverter.ToDouble(_memory.GetArray(_position, 8));
             _position += 8;
-            return value;
+            return val;
         }
 
         public double NextLongDouble()
         {
+            if (Is32Bit)
+                return NextDouble();
+
             var value = PrintfFormatter.ExtendedToDouble(_memory.GetArray(_position, 10));
             _position += 10;
             return value;
@@ -56,6 +85,9 @@ namespace MBBSEmu.HostProcess.ExportedModules
 
         public FarPtr NextPointer(bool near)
         {
+            if (Is32Bit)
+                return FarPtr.FromUInt32(NextDWord());
+
             var offset = NextWord();
             return new FarPtr(near ? _dataSegment : NextWord(), offset);
         }
@@ -162,7 +194,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 //Width
                 if (i < format.Length && format[i] == '*')
                 {
-                    int width = (short)arguments.NextWord();
+                    int width = arguments.NextInt();
                     if (width < 0)
                     {
                         spec.Flags |= EnumPrintfFlags.LeftJustify;
@@ -183,7 +215,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     i++;
                     if (i < format.Length && format[i] == '*')
                     {
-                        int precision = (short)arguments.NextWord();
+                        int precision = arguments.NextInt();
                         spec.Precision = precision < 0 ? -1 : Math.Min(precision, MaxFieldSize);
                         i++;
                     }
@@ -240,7 +272,9 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     case 'd':
                     case 'i':
                         {
-                            long value = spec.Size == ArgumentSize.Long ? (int)arguments.NextDWord() : (short)arguments.NextWord();
+                            long value = spec.Size == ArgumentSize.Long
+                                ? (int)arguments.NextDWord()
+                                : (spec.Size == ArgumentSize.Short ? (short)arguments.NextInt() : arguments.NextInt());
                             WriteInteger(output, (ulong)Math.Abs(value), value < 0, 10, upperCase: false, signed: true, spec);
                             break;
                         }
@@ -249,14 +283,16 @@ namespace MBBSEmu.HostProcess.ExportedModules
                     case 'x':
                     case 'X':
                         {
-                            ulong value = spec.Size == ArgumentSize.Long ? arguments.NextDWord() : arguments.NextWord();
+                            ulong value = spec.Size == ArgumentSize.Long
+                                ? arguments.NextDWord()
+                                : (spec.Size == ArgumentSize.Short ? (ushort)arguments.NextUInt() : arguments.NextUInt());
                             var radix = type switch { 'u' => 10, 'o' => 8, _ => 16 };
                             WriteInteger(output, value, negative: false, radix, upperCase: type == 'X', signed: false, spec);
                             break;
                         }
                     case 'c':
                         {
-                            var character = (byte)arguments.NextWord();
+                            var character = (byte)arguments.NextUInt();
                             var field = suppressNullCharacters && character == 0 ? Array.Empty<byte>() : new[] { character };
                             WriteField(output, "", field, spec, zeroPadAllowed: false);
                             break;
@@ -280,9 +316,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
                         }
                     case 'p':
                         {
-                            //Large memory model pointers print as SSSS:OOOO, near pointers as OOOO
+                            //Large memory model pointers print as SSSS:OOOO, near pointers as OOOO; 32-bit flat pointers print as 8 hex digits
                             var pointer = arguments.NextPointer(spec.Near);
-                            var text = spec.Near ? $"{pointer.Offset:X4}" : $"{pointer.Segment:X4}:{pointer.Offset:X4}";
+                            var text = arguments.Is32Bit
+                                ? $"{pointer.ToUInt32():X8}"
+                                : (spec.Near ? $"{pointer.Offset:X4}" : $"{pointer.Segment:X4}:{pointer.Offset:X4}");
                             WriteField(output, "", Encoding.ASCII.GetBytes(text), spec, zeroPadAllowed: false);
                             break;
                         }
@@ -293,7 +331,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                             if (pointer.IsNull() || !segmentExists(pointer.Segment))
                                 break;
 
-                            if (spec.Size == ArgumentSize.Long)
+                            if (arguments.Is32Bit || spec.Size == ArgumentSize.Long)
                                 memory.SetDWord(pointer, (uint)output.Length);
                             else
                                 memory.SetWord(pointer, (ushort)output.Length);

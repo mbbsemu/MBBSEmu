@@ -6,6 +6,7 @@ using MBBSEmu.DOS;
 using MBBSEmu.Extensions;
 using MBBSEmu.HostProcess.Enums;
 using MBBSEmu.HostProcess.ExportedModules;
+using MBBSEmu.HostProcess.ExportedModules.Win32;
 using MBBSEmu.HostProcess.GlobalRoutines;
 using MBBSEmu.HostProcess.HostRoutines;
 using MBBSEmu.HostProcess.Structs;
@@ -1196,7 +1197,7 @@ namespace MBBSEmu.HostProcess
         public void AddModule(MbbsModule module)
         {
             Logger.Info($"({module.ModuleIdentifier}) Adding Module...");
-            Logger.Info($"({module.ModuleIdentifier}) CRC32: {module.MainModuleDll.File.CRC32}");
+            Logger.Info($"({module.ModuleIdentifier}) CRC32: {module.MainModuleDll.CRC32}");
 
             //Setup Exported Modules
             module.ExportedModuleDictionary.Add(Majorbbs.Segment, GetFunctions(module, "MAJORBBS"));
@@ -1206,31 +1207,84 @@ namespace MBBSEmu.HostProcess
             module.ExportedModuleDictionary.Add(Doscalls.Segment, GetFunctions(module, "DOSCALLS"));
             module.ExportedModuleDictionary.Add(Galmsg.Segment, GetFunctions(module, "GALMSG"));
 
-            //Patch Relocation Information to Bytecode
-            PatchRelocation(module);
-
-            //Run Segments through AOT Decompiler & add them to Memory
-            for (var i = 0; i < module.ModuleDlls.Count; i++)
+            if (module.Is32Bit)
             {
-                var dll = module.ModuleDlls[i];
+                module.Win32Bridge = new Win32ExportBridge(
+                    module,
+                    module.FlatMemory,
+                    (Majorbbs)module.ExportedModuleDictionary[Majorbbs.Segment],
+                    (Galgsbl)module.ExportedModuleDictionary[Galgsbl.Segment],
+                    Logger);
 
-                //Only add the main module to the Modules List
-                if (i == 0)
-                    _modules[module.ModuleIdentifier] = module;
-
-                foreach (var seg in dll.File.SegmentTable)
+                for (var i = 0; i < module.ModuleDlls.Count; i++)
                 {
-                    var originalOrdinal = seg.Ordinal;
-                    seg.Ordinal += dll.SegmentOffset;
-                    module.ProtectedMemory.AddSegment(seg);
-                    Logger.Debug($"({module.ModuleIdentifier}:{dll.File.FileName}:{originalOrdinal}) Segment {seg.Ordinal} ({seg.Data.Length} bytes) loaded!");
+                    var dll = module.ModuleDlls[i];
+                    if (i == 0)
+                        _modules[module.ModuleIdentifier] = module;
+
+                    var loadBase = module.FlatMemory.MapPEImage(dll.PeFile);
+                    Logger.Debug($"({module.ModuleIdentifier}:{dll.FileName}) PE32 image mapped at 0x{loadBase:X8} ({dll.PeFile.SizeOfImage} bytes)");
+
+                    dll.StateCode = (short)(_modules.Count * 10 + i);
+
+                    var initExport = dll.PeFile.Exports.FirstOrDefault(x =>
+                        !string.IsNullOrEmpty(x.Name) &&
+                        x.Name.StartsWith("_INIT__", StringComparison.OrdinalIgnoreCase));
+                    if (initExport != null)
+                    {
+                        var initPtr = FarPtr.FromUInt32(loadBase + initExport.Rva);
+                        Logger.Debug($"({module.ModuleIdentifier}) Located 32-bit _INIT__: {initExport.Name} at 0x{initPtr.ToUInt32():X8}");
+                        dll.EntryPoints["_INIT_"] = initPtr;
+                    }
+                    else
+                    {
+                        Logger.Error($"Unable to locate _INIT__ export in PE32 DLL {dll.FileName}");
+                    }
                 }
 
-                dll.StateCode = (short)(_modules.Count * 10 + i);
+                // Resolve PE32 IATs across all loaded DLLs
+                foreach (var dll in module.ModuleDlls)
+                    module.Win32Bridge.ResolveImports(dll.PeFile, module.ModuleDlls);
+
+                // Run DllMain(hinstDLL, DLL_PROCESS_ATTACH = 1, lpvReserved = 0)
+                foreach (var dll in module.ModuleDlls)
+                {
+                    if (dll.PeFile.AddressOfEntryPoint != 0)
+                    {
+                        var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
+                        var args = new Queue<uint>(new[] { 0u, 1u, dll.PeFile.LoadedImageBase });
+                        module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+                    }
+                }
+            }
+            else
+            {
+                //Patch Relocation Information to Bytecode
+                PatchRelocation(module);
+
+                //Run Segments through AOT Decompiler & add them to Memory
+                for (var i = 0; i < module.ModuleDlls.Count; i++)
+                {
+                    var dll = module.ModuleDlls[i];
+
+                    //Only add the main module to the Modules List
+                    if (i == 0)
+                        _modules[module.ModuleIdentifier] = module;
+
+                    foreach (var seg in dll.File.SegmentTable)
+                    {
+                        var originalOrdinal = seg.Ordinal;
+                        seg.Ordinal += dll.SegmentOffset;
+                        module.ProtectedMemory.AddSegment(seg);
+                        Logger.Debug($"({module.ModuleIdentifier}:{dll.File.FileName}:{originalOrdinal}) Segment {seg.Ordinal} ({seg.Data.Length} bytes) loaded!");
+                    }
+
+                    dll.StateCode = (short)(_modules.Count * 10 + i);
+                }
             }
 
             //Run INIT
-            foreach (var dll in module.ModuleDlls.OrderBy(m => m.File.FileName))
+            foreach (var dll in module.ModuleDlls.OrderBy(m => m.FileName))
             {
                 if (!dll.EntryPoints.TryGetValue("_INIT_", out var entryPointer))
                     continue;
