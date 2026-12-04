@@ -1194,6 +1194,41 @@ namespace MBBSEmu.HostProcess
         ///     - Executing Module "_INIT_" routine
         /// </summary>
         /// <param name="module"></param>
+        /// <summary>
+        ///     Order to run DllMain in: each DLL after the module DLLs it imports (post-order depth-first from the first
+        ///     DLL, then any not reached). Names match case-insensitively, with or without extension; imports of DLLs
+        ///     that aren't part of the module (system DLLs) are ignored, and import cycles are broken where found.
+        /// </summary>
+        internal static List<int> DllInitializationOrder(IReadOnlyList<(string Name, IEnumerable<string> Imports)> dlls)
+        {
+            static string Key(string name) => Path.GetFileNameWithoutExtension(name ?? string.Empty).ToUpperInvariant();
+
+            var indexByName = new Dictionary<string, int>();
+            for (var i = 0; i < dlls.Count; i++)
+                indexByName.TryAdd(Key(dlls[i].Name), i);
+
+            var order = new List<int>(dlls.Count);
+            var state = new byte[dlls.Count]; // 0 = unvisited, 1 = visiting, 2 = done
+
+            void Visit(int i)
+            {
+                if (state[i] != 0)
+                    return; // done, or a cycle back to a DLL being visited
+                state[i] = 1;
+                foreach (var import in dlls[i].Imports)
+                {
+                    if (indexByName.TryGetValue(Key(import), out var dependency))
+                        Visit(dependency);
+                }
+                state[i] = 2;
+                order.Add(i);
+            }
+
+            for (var i = 0; i < dlls.Count; i++)
+                Visit(i);
+            return order;
+        }
+
         public void AddModule(MbbsModule module)
         {
             Logger.Info($"({module.ModuleIdentifier}) Adding Module...");
@@ -1246,8 +1281,12 @@ namespace MBBSEmu.HostProcess
                 foreach (var dll in module.ModuleDlls)
                     module.Win32Bridge.ResolveImports(dll.PeFile, module.ModuleDlls);
 
-                // Run DllMain(hinstDLL, DLL_PROCESS_ATTACH = 1, lpvReserved = 0)
-                foreach (var dll in module.ModuleDlls)
+                // Run DllMain(hinstDLL, DLL_PROCESS_ATTACH = 1, lpvReserved = 0), dependencies first like the Windows
+                // loader, so a DLL's static initializers can call into peers whose CRT is already set up
+                var initializationOrder = DllInitializationOrder(module.ModuleDlls
+                    .Select(d => (d.FileName, (IEnumerable<string>)(d.PeFile?.Imports.Select(i => i.DllName) ?? Enumerable.Empty<string>())))
+                    .ToList());
+                foreach (var dll in initializationOrder.Select(i => module.ModuleDlls[i]))
                 {
                     if (dll.PeFile.AddressOfEntryPoint != 0)
                     {

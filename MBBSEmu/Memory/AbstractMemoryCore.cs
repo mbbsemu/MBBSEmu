@@ -41,13 +41,6 @@ namespace MBBSEmu.Memory
         }
 
         /// <summary>
-        ///     Allocates the specified variable name with the desired size
-        /// </summary>
-        /// <param name="name"></param>
-        /// <param name="size"></param>
-        /// <param name="declarePointer"></param>
-        /// <returns></returns>
-        /// <summary>
         ///     Registers an already allocated block under a variable name (for allocations larger than AllocateVariable's
         ///     ushort size), optionally declaring a "*name" pointer variable to it
         /// </summary>
@@ -61,6 +54,13 @@ namespace MBBSEmu.Memory
             }
         }
 
+        /// <summary>
+        ///     Allocates the specified variable name with the desired size
+        /// </summary>
+        /// <param name="name"></param>
+        /// <param name="size"></param>
+        /// <param name="declarePointer"></param>
+        /// <returns></returns>
         public FarPtr AllocateVariable(string name, ushort size, bool declarePointer = false)
         {
             if (!string.IsNullOrEmpty(name) && _variablePointerDictionary.ContainsKey(name))

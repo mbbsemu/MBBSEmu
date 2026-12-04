@@ -227,7 +227,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
         }
 
-        private uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls)
+        internal uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls)
         {
             var dll = dllName.ToUpperInvariant();
 
@@ -277,13 +277,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
 
             var label = imp.IsByOrdinal ? $"{dllName}!#{imp.Ordinal}" : $"{dllName}!{imp.Name}";
-            _logger.Warn($"({_module.ModuleIdentifier}) Unresolved PE32 import: {label}");
-            return GetOrCreateThunk(label, regs =>
-            {
-                _logger.Error($"({_module.ModuleIdentifier}) Called unresolved PE32 import: {label}");
-                regs.EAX = 0;
-                return 0;
-            });
+            _logger.Warn($"({_module?.ModuleIdentifier}) Unresolved PE32 import: {label}");
+
+            // System DLLs (USER32, ADVAPI32, WS2_32, ...) are stdcall: returning without popping the arguments would leave
+            // ESP wrong, so the call fails here like unknown KERNEL32/CRT imports do
+            return GetOrCreateThunk(label, _ => throw new NotImplementedException($"Unresolved 32-bit PE32 import called: {label}"));
         }
 
         private uint ResolveWgServerImport(PEImportEntry imp)
@@ -527,7 +525,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "GetModuleHandleA" => regs =>
                 {
                     var lpName = _memory.GetDWord32(regs.ESP + 4u);
-                    regs.EAX = lpName == 0 ? _mainImageBase : 0;
+                    regs.EAX = lpName == 0 ? _mainImageBase : FindLoadedModuleBase(ReadCString(lpName));
+                    if (regs.EAX == 0)
+                        _lastError = 126; // ERROR_MOD_NOT_FOUND
                     return 4;
                 },
                 "GetProcessHeap" => regs =>
@@ -976,8 +976,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     for (var p = start; p < end; p += 4)
                     {
                         var fn = _memory.GetDWord32(p);
-                        if (fn != 0)
-                            _module.Execute(FarPtr.FromUInt32(fn), ushort.MaxValue, true, true);
+                        if (fn == 0)
+                            continue;
+
+                        _module.Execute(FarPtr.FromUInt32(fn), ushort.MaxValue, true, true);
+                        if (StopAfterCrashedInitializer(regs))
+                            break;
                     }
                     return 0;
                 },
@@ -992,6 +996,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                         if (fn != 0)
                         {
                             var r = _module.Execute(FarPtr.FromUInt32(fn), ushort.MaxValue, true, true);
+                            if (StopAfterCrashedInitializer(regs))
+                            {
+                                ret = 1;
+                                break;
+                            }
                             if (r.EAX != 0)
                             {
                                 ret = r.EAX;
@@ -1043,6 +1052,41 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         // =========================================================================
         // CRT Helpers
         // =========================================================================
+
+        /// <summary>
+        ///     After a static initializer called through _initterm/_initterm_e crashes, Execute32 has already disabled the
+        ///     module and saved a crash report: stop running initializers against half-initialized state and halt the
+        ///     calling CRT startup code. Returns true when that happened.
+        /// </summary>
+        private bool StopAfterCrashedInitializer(ICpuRegisters regs)
+        {
+            if (_module?.ModuleConfig?.ModuleEnabled != false)
+                return false;
+
+            regs.Halt = true;
+            return true;
+        }
+
+        /// <summary>
+        ///     Load address of one of the module's PE32 DLLs by name (case-insensitive, any path and with or without the
+        ///     extension), or 0 if it isn't loaded
+        /// </summary>
+        private uint FindLoadedModuleBase(string name)
+        {
+            if (_module == null || string.IsNullOrEmpty(name))
+                return 0;
+
+            var wanted = System.IO.Path.GetFileNameWithoutExtension(name.Replace('\\', '/').Split('/')[^1]);
+            foreach (var dll in _module.ModuleDlls)
+            {
+                if (dll?.PeFile == null)
+                    continue;
+                if (string.Equals(System.IO.Path.GetFileNameWithoutExtension(dll.FileName), wanted, StringComparison.OrdinalIgnoreCase))
+                    return dll.PeFile.LoadedImageBase;
+            }
+
+            return 0;
+        }
 
         private uint AllocateHeap32(uint bytes)
         {
@@ -1269,7 +1313,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 }
 
                 // Length modifier
-                var lengthMod = 0; // 0=int, -1=short, -2=char, 1=long, 2=long long
+                var lengthMod = 0; // 0=int, -1=short, -2=char, 1=long, 2=long long, 3=long double
                 if (fi < fmt.Length && fmt[fi] == 'h')
                 {
                     fi++;
@@ -1281,6 +1325,29 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     fi++;
                     lengthMod = 1;
                     if (fi < fmt.Length && fmt[fi] == 'l') { fi++; lengthMod = 2; }
+                }
+                else if (fi < fmt.Length && fmt[fi] == 'L')
+                {
+                    fi++;
+                    lengthMod = 3;
+                }
+                else if (fi + 2 < fmt.Length && fmt[fi] == 'I' && fmt[fi + 1] == '6' && fmt[fi + 2] == '4')
+                {
+                    fi += 3;
+                    lengthMod = 2;
+                }
+                else if (fi + 2 < fmt.Length && fmt[fi] == 'I' && fmt[fi + 1] == '3' && fmt[fi + 2] == '2')
+                {
+                    fi += 3;
+                }
+                else if (fi < fmt.Length && fmt[fi] is 'j')
+                {
+                    fi++;
+                    lengthMod = 2;
+                }
+                else if (fi < fmt.Length && fmt[fi] is 'z' or 't' or 'I')
+                {
+                    fi++; // size_t / ptrdiff_t: 32-bit
                 }
 
                 if (fi >= fmt.Length) break;
@@ -1313,9 +1380,74 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     continue;
                 }
 
+                if (spec == '[')
+                {
+                    // Scanset: [abc], [^abc], []abc] (']' first is literal), ranges a-z; no leading whitespace skip
+                    var negate = fi < fmt.Length && fmt[fi] == '^';
+                    if (negate) fi++;
+                    var set = new HashSet<char>();
+                    var first = true;
+                    while (fi < fmt.Length && (fmt[fi] != ']' || first))
+                    {
+                        if (fi + 2 < fmt.Length && fmt[fi + 1] == '-' && fmt[fi + 2] != ']')
+                        {
+                            for (var ch = fmt[fi]; ch <= fmt[fi + 2]; ch++)
+                                set.Add(ch);
+                            fi += 3;
+                        }
+                        else
+                        {
+                            set.Add(fmt[fi++]);
+                        }
+                        first = false;
+                    }
+                    if (fi < fmt.Length) fi++; // closing ']'
+
+                    if (bi >= input.Length) return assigned == 0 ? -1 : assigned;
+                    var start = bi;
+                    var maxEnd = width > 0 ? Math.Min(input.Length, bi + width) : input.Length;
+                    while (bi < maxEnd && set.Contains(input[bi]) != negate) bi++;
+                    if (bi == start) break;
+                    if (!suppress)
+                    {
+                        var outPtr = _memory.GetDWord32(vaCur);
+                        vaCur += 4;
+                        uint k = 0;
+                        for (var q = start; q < bi; q++, k++)
+                            _memory.SetByte32(outPtr + k, (byte)input[q]);
+                        _memory.SetByte32(outPtr + k, 0);
+                        assigned++;
+                    }
+                    continue;
+                }
+
                 // Skip leading whitespace for all other specifiers
                 while (bi < input.Length && char.IsWhiteSpace(input[bi])) bi++;
                 if (bi >= input.Length) return assigned == 0 ? -1 : assigned;
+
+                if (spec is 'f' or 'e' or 'g' or 'E' or 'G' or 'a' or 'A')
+                {
+                    var maxEnd = width > 0 ? Math.Min(input.Length, bi + width) : input.Length;
+                    var end = ScanFloatToken(input, bi, maxEnd);
+                    if (end == bi) break;
+                    var text = input.Substring(bi, end - bi);
+                    var value = text.Length >= 3 && char.IsLetter(text[^1]) && !char.IsDigit(text[0]) && text[0] != '.'
+                        ? ParseSpecialFloat(text)
+                        : double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    bi = end;
+                    if (!suppress)
+                    {
+                        var outPtr = _memory.GetDWord32(vaCur);
+                        vaCur += 4;
+                        // MSVC long double is double; float otherwise
+                        if (lengthMod is 1 or 3)
+                            _memory.SetQWord32(outPtr, BitConverter.DoubleToUInt64Bits(value));
+                        else
+                            _memory.SetDWord32(outPtr, BitConverter.SingleToUInt32Bits((float)value));
+                        assigned++;
+                    }
+                    continue;
+                }
 
                 if (spec == 's')
                 {
@@ -1400,10 +1532,57 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     continue;
                 }
 
+                _logger.Warn($"({_module?.ModuleIdentifier}) sscanf: unsupported conversion '%{spec}' in \"{fmt}\"; stopping after {assigned} assignments");
                 break;
             }
 
             return assigned;
+        }
+
+        /// <summary>
+        ///     End of the longest strtod-style floating point token at input[start..maxEnd): optional sign, then digits with an
+        ///     optional '.', and an optional exponent; or inf/infinity/nan. Returns start when there is no number.
+        /// </summary>
+        private static int ScanFloatToken(string input, int start, int maxEnd)
+        {
+            var pos = start;
+            if (pos < maxEnd && (input[pos] == '+' || input[pos] == '-')) pos++;
+
+            foreach (var word in new[] { "infinity", "inf", "nan" })
+            {
+                if (pos + word.Length <= maxEnd && string.Compare(input, pos, word, 0, word.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                    return pos + word.Length;
+            }
+
+            var digits = 0;
+            while (pos < maxEnd && char.IsDigit(input[pos])) { pos++; digits++; }
+            if (pos < maxEnd && input[pos] == '.')
+            {
+                pos++;
+                while (pos < maxEnd && char.IsDigit(input[pos])) { pos++; digits++; }
+            }
+            if (digits == 0)
+                return start;
+
+            if (pos < maxEnd && (input[pos] == 'e' || input[pos] == 'E'))
+            {
+                var exp = pos + 1;
+                if (exp < maxEnd && (input[exp] == '+' || input[exp] == '-')) exp++;
+                var expDigits = exp;
+                while (exp < maxEnd && char.IsDigit(input[exp])) exp++;
+                if (exp > expDigits)
+                    pos = exp; // only consume the exponent if it has digits
+            }
+
+            return pos;
+        }
+
+        private static double ParseSpecialFloat(string text)
+        {
+            var negative = text[0] == '-';
+            var body = text.TrimStart('+', '-');
+            var value = body.StartsWith("n", StringComparison.OrdinalIgnoreCase) ? double.NaN : double.PositiveInfinity;
+            return negative ? -value : value;
         }
 
         private void WriteScannedInt(uint addr, long value, int lengthMod)

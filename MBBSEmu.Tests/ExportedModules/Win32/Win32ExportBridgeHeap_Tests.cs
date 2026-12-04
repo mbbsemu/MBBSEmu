@@ -194,5 +194,71 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("__stdio_common_vsprintf_s", false, 0, 0, buf, 8, CString("abc"), 0, 0).Should().Be(3u);
             ReadString(buf, 4).Should().Be("abc\0");
         }
+
+        [Fact]
+        public void UnresolvedSystemDllImport_ThrowsAtCall()
+        {
+            var thunk = _bridge.ResolveImport("USER32.dll", new PEImportEntry { Name = "MessageBoxA" }, null);
+            _cpu.Reset32(Flat32MemoryCore.STACK_TOP);
+            Action act = () => _bridge.InvokeThunk(thunk, _cpu);
+            act.Should().Throw<NotImplementedException>().WithMessage("*USER32.dll!MessageBoxA*");
+        }
+
+        [Fact]
+        public void GetModuleHandleA_UnknownName_FailsWithModNotFound()
+        {
+            Call("GetModuleHandleA", true, CString("NOSUCH.DLL")).Should().Be(0u);
+            Call("GetLastError", true).Should().Be(126u);
+        }
+
+        private uint ScanBuffer(int size) => _memory.Malloc((uint)size).ToUInt32();
+
+        [Fact]
+        public void Sscanf_FloatConversions()
+        {
+            var i = ScanBuffer(4);
+            var d = ScanBuffer(8);
+            var f = ScanBuffer(4);
+            var e = ScanBuffer(8);
+            Call("sscanf", false, CString("12 3.5 -0.25 1.5e3"), CString("%d %lf %f %le"), i, d, f, e).Should().Be(4u);
+            _memory.GetDWord32(i).Should().Be(12u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(3.5);
+            BitConverter.UInt32BitsToSingle(_memory.GetDWord32(f)).Should().Be(-0.25f);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(e)).Should().Be(1500.0);
+        }
+
+        [Fact]
+        public void Sscanf_ExponentWithoutDigits_IsNotConsumed()
+        {
+            var d = ScanBuffer(8);
+            var rest = ScanBuffer(8);
+            Call("sscanf", false, CString("2ex"), CString("%lf%s"), d, rest).Should().Be(2u);
+            BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(2.0);
+            Encoding.ASCII.GetString(_memory.GetString32(rest, stripNull: true)).Should().Be("ex");
+        }
+
+        [Fact]
+        public void Sscanf_Scansets()
+        {
+            var name = ScanBuffer(16);
+            var n = ScanBuffer(4);
+            var word = ScanBuffer(16);
+            Call("sscanf", false, CString("bob smith,42 xyz"), CString("%[^,],%d %[a-z]"), name, n, word).Should().Be(3u);
+            Encoding.ASCII.GetString(_memory.GetString32(name, stripNull: true)).Should().Be("bob smith");
+            _memory.GetDWord32(n).Should().Be(42u);
+            Encoding.ASCII.GetString(_memory.GetString32(word, stripNull: true)).Should().Be("xyz");
+
+            var bracket = ScanBuffer(16);
+            Call("sscanf", false, CString("]]a"), CString("%[]]"), bracket).Should().Be(1u);
+            Encoding.ASCII.GetString(_memory.GetString32(bracket, stripNull: true)).Should().Be("]]");
+        }
+
+        [Fact]
+        public void Sscanf_I64_WritesEightBytes()
+        {
+            var v = ScanBuffer(8);
+            Call("sscanf", false, CString("-5"), CString("%I64d"), v).Should().Be(1u);
+            _memory.GetQWord32(v).Should().Be(unchecked((ulong)-5L));
+        }
 }
 }
