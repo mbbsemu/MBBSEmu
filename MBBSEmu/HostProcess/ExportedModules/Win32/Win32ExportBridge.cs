@@ -1,4 +1,5 @@
 using MBBSEmu.CPU;
+using MBBSEmu.Date;
 using MBBSEmu.Disassembler;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
@@ -146,8 +147,21 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             { 1351, "VDAPTR" },
         };
 
-        public Win32ExportBridge(MbbsModule module, Flat32MemoryCore memory, Majorbbs majorbbs, Galgsbl galgsbl, IMessageLogger logger)
+        /// <summary>
+        ///     Time source for the Win32 time functions: the host's injected clock (FakeClock in tests), so 32-bit modules
+        ///     see the same time as the rest of the emulator
+        /// </summary>
+        private readonly IClock _clock;
+
+        /// <summary>
+        ///     Fixed QueryPerformanceFrequency: 100ns ticks, like FILETIME
+        /// </summary>
+        private const ulong PerformanceFrequency = 10_000_000;
+
+        public Win32ExportBridge(MbbsModule module, Flat32MemoryCore memory, Majorbbs majorbbs, Galgsbl galgsbl, IMessageLogger logger,
+            IClock clock = null)
         {
+            _clock = clock ?? new SystemClock();
             _module = module;
             _memory = memory;
             _majorbbs = majorbbs;
@@ -229,7 +243,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
         }
 
-        internal uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls)
+        /// <summary>
+        ///     Forwarder chains longer than this are treated as unresolved (guards against forwarding cycles)
+        /// </summary>
+        private const int MaxForwarderDepth = 8;
+
+        internal uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls, int forwardDepth = 0)
         {
             var dll = dllName.ToUpperInvariant();
 
@@ -259,20 +278,30 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     if (!string.Equals(other.FileName, dllName, StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    if (imp.IsByOrdinal)
+                    foreach (var exp in other.PeFile.Exports)
                     {
-                        foreach (var exp in other.PeFile.Exports)
+                        var matches = imp.IsByOrdinal
+                            ? exp.Ordinal == imp.Ordinal
+                            : string.Equals(exp.Name, imp.Name, StringComparison.OrdinalIgnoreCase);
+                        if (!matches)
+                            continue;
+
+                        if (exp.Rva != 0)
+                            return other.PeFile.LoadedImageBase + exp.Rva;
+
+                        // Forwarder ("DLL.Symbol" or "DLL.#ordinal"): resolve the target like any other import
+                        if (!string.IsNullOrEmpty(exp.Forwarder) && forwardDepth < MaxForwarderDepth)
                         {
-                            if (exp.Ordinal == imp.Ordinal && exp.Rva != 0)
-                                return other.PeFile.LoadedImageBase + exp.Rva;
-                        }
-                    }
-                    else
-                    {
-                        foreach (var exp in other.PeFile.Exports)
-                        {
-                            if (string.Equals(exp.Name, imp.Name, StringComparison.OrdinalIgnoreCase) && exp.Rva != 0)
-                                return other.PeFile.LoadedImageBase + exp.Rva;
+                            var dot = exp.Forwarder.LastIndexOf('.');
+                            if (dot > 0)
+                            {
+                                var targetDll = exp.Forwarder[..dot] + ".dll";
+                                var symbol = exp.Forwarder[(dot + 1)..];
+                                var target = symbol.StartsWith('#') && ushort.TryParse(symbol[1..], out var ordinal)
+                                    ? new PEImportEntry { IsByOrdinal = true, Ordinal = ordinal }
+                                    : new PEImportEntry { Name = symbol };
+                                return ResolveImport(targetDll, target, moduleDlls, forwardDepth + 1);
+                            }
                         }
                     }
                 }
@@ -458,7 +487,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var ptr = _memory.GetDWord32(regs.ESP + 4u);
                     if (ptr != 0)
                     {
-                        var ft = (ulong)DateTime.UtcNow.ToFileTimeUtc();
+                        var ft = (ulong)_clock.Now.ToFileTimeUtc();
                         _memory.SetDWord32(ptr, (uint)(ft & 0xFFFFFFFF));
                         _memory.SetDWord32(ptr + 4u, (uint)(ft >> 32));
                     }
@@ -479,7 +508,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var ptr = _memory.GetDWord32(regs.ESP + 4u);
                     if (ptr != 0)
                     {
-                        var ts = (ulong)Stopwatch.GetTimestamp();
+                        var ts = (ulong)(_clock.CurrentTick * PerformanceFrequency);
                         _memory.SetDWord32(ptr, (uint)(ts & 0xFFFFFFFF));
                         _memory.SetDWord32(ptr + 4u, (uint)(ts >> 32));
                     }
@@ -491,7 +520,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var ptr = _memory.GetDWord32(regs.ESP + 4u);
                     if (ptr != 0)
                     {
-                        var freq = (ulong)Stopwatch.Frequency;
+                        var freq = PerformanceFrequency;
                         _memory.SetDWord32(ptr, (uint)(freq & 0xFFFFFFFF));
                         _memory.SetDWord32(ptr + 4u, (uint)(freq >> 32));
                     }
@@ -511,7 +540,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
                 "GetTickCount" => regs =>
                 {
-                    regs.EAX = (uint)Environment.TickCount;
+                    regs.EAX = unchecked((uint)(ulong)(_clock.CurrentTick * 1000.0)); // milliseconds, wrapping like GetTickCount
                     return 0;
                 },
                 "GetLastError" => regs =>
@@ -1054,8 +1083,27 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     regs.EAX = 0;
                     return 0;
                 },
-                "_register_onexit_function" or "_execute_onexit_table" or "_crt_atexit" => regs =>
+                "_register_onexit_function" => regs =>
                 {
+                    var table = _memory.GetDWord32(regs.ESP + 4u);
+                    var function = _memory.GetDWord32(regs.ESP + 8u);
+                    if (!_onexitTables.TryGetValue(table, out var handlers))
+                        _onexitTables[table] = handlers = new List<uint>();
+                    handlers.Add(function);
+                    regs.EAX = 0;
+                    return 0;
+                },
+                "_crt_atexit" => regs =>
+                {
+                    _processExitHandlers.Add(_memory.GetDWord32(regs.ESP + 4u));
+                    regs.EAX = 0;
+                    return 0;
+                },
+                "_execute_onexit_table" => regs =>
+                {
+                    var table = _memory.GetDWord32(regs.ESP + 4u);
+                    if (_onexitTables.Remove(table, out var handlers))
+                        RunExitHandlers(handlers);
                     regs.EAX = 0;
                     return 0;
                 },
@@ -1103,6 +1151,44 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
             return 0;
         }
+
+        /// <summary>
+        ///     atexit/static-destructor handlers registered with _register_onexit_function, by table address; the CRT runs
+        ///     its table through _execute_onexit_table during DllMain(DLL_PROCESS_DETACH)
+        /// </summary>
+        private readonly Dictionary<uint, List<uint>> _onexitTables = new();
+
+        /// <summary>
+        ///     Handlers registered with _crt_atexit (the process-wide table), run by <see cref="RunProcessExitHandlers"/>
+        /// </summary>
+        private readonly List<uint> _processExitHandlers = new();
+
+        /// <summary>
+        ///     Runs handlers last-registered-first, as atexit does
+        /// </summary>
+        private void RunExitHandlers(List<uint> handlers)
+        {
+            // Copy first: a handler may register more handlers (or run the table) while it runs
+            var toRun = handlers.ToArray();
+            handlers.Clear();
+            for (var i = toRun.Length - 1; i >= 0; i--)
+                ExecuteRoutine(toRun[i]);
+        }
+
+        /// <summary>
+        ///     Runs a module routine at a flat address (overridable so tests can observe calls without a loaded module)
+        /// </summary>
+        internal Action<uint> ExecuteRoutine
+        {
+            get => _executeRoutine ??= address => _module.Execute(FarPtr.FromUInt32(address), ushort.MaxValue, true, true);
+            set => _executeRoutine = value;
+        }
+        private Action<uint> _executeRoutine;
+
+        /// <summary>
+        ///     Runs the process-wide atexit handlers (_crt_atexit) once, after every DLL has been detached
+        /// </summary>
+        public void RunProcessExitHandlers() => RunExitHandlers(_processExitHandlers);
 
         private uint AllocateHeap32(uint bytes)
         {

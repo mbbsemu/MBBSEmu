@@ -547,6 +547,7 @@ namespace MBBSEmu.HostProcess
 
             // let modules clean themselves up
             CallModuleRoutine("finrou", module => Logger.Info($"Calling shutdown routine on module {module.ModuleIdentifier}"));
+            DetachPe32Modules();
 
             //clean up modules
             foreach (var module in _modules.Values.ToList())
@@ -1249,6 +1250,34 @@ namespace MBBSEmu.HostProcess
             return order;
         }
 
+        /// <summary>
+        ///     Unloads enabled 32-bit modules the way Windows does at process exit: DllMain(DLL_PROCESS_DETACH) for each DLL in
+        ///     reverse initialization order (the CRT runs the DLL's atexit handlers and static destructors there), then the
+        ///     process-wide _crt_atexit handlers
+        /// </summary>
+        private void DetachPe32Modules()
+        {
+            foreach (var module in EnabledModules().Where(m => m.Is32Bit && m.Win32Bridge != null))
+            {
+                var order = DllInitializationOrder(module.ModuleDlls
+                    .Select(d => (d.FileName, (IEnumerable<string>)(d.PeFile?.Imports.Select(i => i.DllName) ?? Enumerable.Empty<string>())))
+                    .ToList());
+
+                foreach (var dll in Enumerable.Reverse(order).Select(i => module.ModuleDlls[i]))
+                {
+                    if (dll.PeFile.AddressOfEntryPoint == 0 || module.ModuleConfig.ModuleEnabled == false)
+                        continue;
+
+                    var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
+                    var args = new Queue<uint>(new[] { 0u, 0u, dll.PeFile.LoadedImageBase }); // DLL_PROCESS_DETACH = 0
+                    module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+                }
+
+                if (module.ModuleConfig.ModuleEnabled != false)
+                    module.Win32Bridge.RunProcessExitHandlers();
+            }
+        }
+
         public void AddModule(MbbsModule module)
         {
             Logger.Info($"({module.ModuleIdentifier}) Adding Module...");
@@ -1269,7 +1298,8 @@ namespace MBBSEmu.HostProcess
                     module.FlatMemory,
                     (Majorbbs)module.ExportedModuleDictionary[Majorbbs.Segment],
                     (Galgsbl)module.ExportedModuleDictionary[Galgsbl.Segment],
-                    Logger);
+                    Logger,
+                    Clock);
 
                 for (var i = 0; i < module.ModuleDlls.Count; i++)
                 {
@@ -1941,6 +1971,7 @@ namespace MBBSEmu.HostProcess
 
             CallModuleRoutine("mcurou", module => Logger.Info($"Calling nightly cleanup routine on module {module.ModuleIdentifier}"));
             CallModuleRoutine("finrou", module => Logger.Info($"Calling finish-up (sys-shutdown) routine on module {module.ModuleIdentifier}"));
+            DetachPe32Modules();
 
             //Save current module config
             var moduleConfigurations = (from m in _modules select m.Value.ModuleConfig).ToList();

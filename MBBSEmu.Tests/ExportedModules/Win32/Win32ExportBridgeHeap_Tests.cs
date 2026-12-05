@@ -466,5 +466,83 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
         {
             Call("atoi", false, CString(text)).Should().Be(expected);
         }
+
+        [Fact]
+        public void OnexitTables_RunLastRegisteredFirst_AndOnlyOnce()
+        {
+            var ran = new System.Collections.Generic.List<uint>();
+            _bridge.ExecuteRoutine = ran.Add;
+            const uint table = 0x20001000;
+
+            Call("_register_onexit_function", false, table, 0x10001111);
+            Call("_register_onexit_function", false, table, 0x10002222);
+            Call("_register_onexit_function", false, 0x20002000, 0x10009999); // another table
+            Call("_execute_onexit_table", false, table).Should().Be(0u);
+            ran.Should().Equal(0x10002222u, 0x10001111u);
+
+            Call("_execute_onexit_table", false, table);
+            ran.Should().HaveCount(2, "a table runs once");
+
+            Call("_crt_atexit", false, 0x1000AAAA);
+            Call("_crt_atexit", false, 0x1000BBBB);
+            _bridge.RunProcessExitHandlers();
+            ran.Should().Equal(0x10002222u, 0x10001111u, 0x1000BBBBu, 0x1000AAAAu);
+        }
+
+        [Fact]
+        public void TimeFunctions_UseTheInjectedClock()
+        {
+            var clock = new MBBSEmu.Date.FakeClock { Now = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc), CurrentTick = 12.345 };
+            var bridge = new Win32ExportBridge(null, _memory, null, null, new MessageLogger(), clock);
+            uint CallK(string name, params uint[] args)
+            {
+                var thunk = bridge.ResolveKernel32Import(new PEImportEntry { Name = name });
+                _cpu.Reset32(Flat32MemoryCore.STACK_TOP);
+                for (var i = args.Length - 1; i >= 0; i--) _cpu.PushDWord(args[i]);
+                _cpu.PushDWord(0xDEADBEEF);
+                bridge.InvokeThunk(thunk, _cpu);
+                return _cpu.Registers.EAX;
+            }
+
+            CallK("GetTickCount").Should().Be(12345u);
+
+            var ft = _memory.Malloc(8).ToUInt32();
+            CallK("GetSystemTimeAsFileTime", ft);
+            _memory.GetQWord32(ft).Should().Be((ulong)clock.Now.ToFileTimeUtc());
+
+            var counter = _memory.Malloc(8).ToUInt32();
+            var freq = _memory.Malloc(8).ToUInt32();
+            CallK("QueryPerformanceFrequency", freq);
+            CallK("QueryPerformanceCounter", counter);
+            ((double)_memory.GetQWord32(counter) / _memory.GetQWord32(freq)).Should().BeApproximately(12.345, 1e-6);
+        }
+
+        [Fact]
+        public void PeerDllForwarder_ResolvesToTheTarget()
+        {
+            var bytes = MBBSEmu.Resources.ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            MBBSEmu.Module.MbbsDll Dll(string name, uint loadBase)
+            {
+                var pe = new PEFile(new MessageLogger(), name, bytes) { FileName = name, LoadedImageBase = loadBase };
+                pe.Exports.Clear();
+                return new MBBSEmu.Module.MbbsDll(null, new MessageLogger()) { PeFile = pe };
+            }
+
+            var b = Dll("B.DLL", 0x10100000);
+            var c = Dll("C.DLL", 0x10200000);
+            b.PeFile.Exports.Add(new PEExport { Name = "helper", Forwarder = "C.realHelper" });
+            b.PeFile.Exports.Add(new PEExport { Name = "byOrd", Forwarder = "C.#7" });
+            b.PeFile.Exports.Add(new PEExport { Name = "loop", Forwarder = "B.loop" });
+            c.PeFile.Exports.Add(new PEExport { Name = "realHelper", Rva = 0x1234 });
+            c.PeFile.Exports.Add(new PEExport { Name = "seven", Ordinal = 7, Rva = 0x7777 });
+            var dlls = new[] { b, c };
+
+            _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "helper" }, dlls).Should().Be(0x10201234u);
+            _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "byOrd" }, dlls).Should().Be(0x10207777u);
+
+            // A forwarding cycle ends at the depth limit as an unresolved (throwing) import
+            var loopThunk = _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "loop" }, dlls);
+            loopThunk.Should().BeGreaterThanOrEqualTo(Flat32MemoryCore.THUNK_BASE);
+        }
 }
 }

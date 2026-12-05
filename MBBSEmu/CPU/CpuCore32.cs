@@ -2501,10 +2501,31 @@ namespace MBBSEmu.CPU
             _xmm[dst] = (ulong)BitConverter.DoubleToInt64Bits(v);
         }
 
+        /// <summary>
+        ///     Narrows a double to float using the MXCSR rounding control (bits 13-14): the nearest float is computed, then
+        ///     stepped one ulp toward the directed rounding's side when it landed on the wrong side of the exact value
+        /// </summary>
+        private float RoundToSingleMxcsr(double value)
+        {
+            var nearest = (float)value;
+            if (double.IsNaN(value) || double.IsInfinity(value) || (double)nearest == value)
+                return nearest;
+
+            return ((_mxcsr >> 13) & 3) switch
+            {
+                1 => nearest > value ? MathF.BitDecrement(nearest) : nearest,                        // toward -inf
+                2 => nearest < value ? MathF.BitIncrement(nearest) : nearest,                        // toward +inf
+                3 => Math.Abs((double)nearest) > Math.Abs(value)                                     // toward zero
+                    ? (nearest > 0 ? MathF.BitDecrement(nearest) : MathF.BitIncrement(nearest))
+                    : nearest,
+                _ => nearest                                                                         // nearest-even
+            };
+        }
+
         private void Op_Sse_Cvtsi2ss()
         {
             var dst = XmmIndex(_ins.Op0Register) * 2;
-            var v = (float)(int)ReadOp32(1);
+            var v = RoundToSingleMxcsr((int)ReadOp32(1));
             var bits = (uint)BitConverter.SingleToInt32Bits(v);
             _xmm[dst] = (_xmm[dst] & 0xFFFFFFFF00000000UL) | bits;
         }
@@ -2512,7 +2533,7 @@ namespace MBBSEmu.CPU
         private void Op_Sse_Cvtsd2ss()
         {
             var dst = XmmIndex(_ins.Op0Register) * 2;
-            var v = (float)ReadXmmDouble(1);
+            var v = RoundToSingleMxcsr(ReadXmmDouble(1));
             var bits = (uint)BitConverter.SingleToInt32Bits(v);
             _xmm[dst] = (_xmm[dst] & 0xFFFFFFFF00000000UL) | bits;
         }
