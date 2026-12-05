@@ -551,8 +551,18 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
                 "HeapReAlloc" => regs =>
                 {
+                    const uint HEAP_REALLOC_IN_PLACE_ONLY = 0x10;
+                    var flags = _memory.GetDWord32(regs.ESP + 8u);
                     var oldPtr = _memory.GetDWord32(regs.ESP + 12u);
                     var bytes = _memory.GetDWord32(regs.ESP + 16u);
+                    if ((flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0)
+                    {
+                        // The caller keeps using oldPtr: resize within the block's size class, or fail without moving it
+                        regs.EAX = _memory.TryResizeInPlace(FarPtr.FromUInt32(oldPtr), bytes) ? oldPtr : 0u;
+                        if (regs.EAX == 0)
+                            _lastError = 8; // ERROR_NOT_ENOUGH_MEMORY
+                        return 16;
+                    }
                     regs.EAX = ReallocHeap32(oldPtr, bytes);
                     return 16;
                 },
@@ -870,7 +880,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 // Numeric conversions
                 "atoi" or "atol" => regs =>
                 {
-                    var s = ReadCString(_memory.GetDWord32(regs.ESP + 4u)).TrimStart();
+                    // C isspace/isdigit in the C locale: ASCII only (.NET's TrimStart/IsDigit accept more)
+                    var s = ReadCString(_memory.GetDWord32(regs.ESP + 4u));
+                    var start = 0;
+                    while (start < s.Length && IsAsciiSpace(s[start])) start++;
+                    s = s.Substring(start);
                     int val = 0;
                     var neg = false;
                     var idx = 0;
@@ -879,7 +893,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                         neg = s[idx] == '-';
                         idx++;
                     }
-                    while (idx < s.Length && char.IsDigit(s[idx]))
+                    while (idx < s.Length && char.IsAsciiDigit(s[idx]))
                     {
                         val = val * 10 + (s[idx] - '0');
                         idx++;

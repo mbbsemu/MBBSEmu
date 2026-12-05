@@ -273,9 +273,11 @@ namespace MBBSEmu.HostProcess
                 {
                     AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
                 }
-                catch (ModuleInitializationException e)
+                catch (Exception e)
                 {
-                    Logger.Error($"{e.Message}; removing module");
+                    // Any failure (a DllMain that fails, a malformed PE32 image, NE/PE mixing, an import that won't
+                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later
+                    Logger.Error($"({m.ModuleIdentifier}) Unable to load module: {e.Message}; removing it");
                     moduleConfigurations.RemoveAll(x => x.ModuleIdentifier == m.ModuleIdentifier);
                     RemoveModuleArtifacts(m.ModuleIdentifier);
                 }
@@ -1290,9 +1292,12 @@ namespace MBBSEmu.HostProcess
                         Logger.Debug($"({module.ModuleIdentifier}) Located 32-bit _INIT__: {initExport.Name} at 0x{initPtr.ToUInt32():X8}");
                         dll.EntryPoints["_INIT_"] = initPtr;
                     }
-                    else
+                    else if (i == 0)
                     {
-                        Logger.Error($"Unable to locate _INIT__ export in PE32 DLL {dll.FileName}");
+                        // Without _INIT_ the module never registers itself, and the "not properly initialized" checks
+                        // (which look for exactly one entry point) wouldn't catch it
+                        throw new ModuleInitializationException(
+                            $"({module.ModuleIdentifier}) Unable to locate _INIT__ export in main PE32 DLL {dll.FileName}");
                     }
                 }
 

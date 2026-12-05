@@ -441,5 +441,30 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             _memory.GetBytes32(result, 4096).ToArray().Should().OnlyContain(b => b == 0);
             Call("malloc", false, 64).Should().NotBe(block, "the original block wasn't freed");
         }
+
+        [Fact]
+        public void HeapReAlloc_InPlaceOnly_ResizesWithinTheBlockOrFails()
+        {
+            const uint HEAP_REALLOC_IN_PLACE_ONLY = 0x10;
+            var heap = Call("GetProcessHeap", true);
+            var p = Call("HeapAlloc", true, heap, 0, 100); // size class 112
+            _memory.SetDWord32(p, 0x12345678);
+
+            Call("HeapReAlloc", true, heap, HEAP_REALLOC_IN_PLACE_ONLY, p, 110).Should().Be(p);
+            _memory.GetDWord32(p).Should().Be(0x12345678u, "the block didn't move");
+
+            Call("HeapReAlloc", true, heap, HEAP_REALLOC_IN_PLACE_ONLY, p, 5000).Should().Be(0u);
+            Call("GetLastError", true).Should().Be(8u);
+            _memory.GetDWord32(p).Should().Be(0x12345678u, "a failed in-place resize leaves the block alone");
+        }
+
+        [Theory]
+        [InlineData("  42", 42u)]
+        [InlineData("\t-7x", 0xFFFFFFF9u)]
+        [InlineData("\u001F42", 0u)]   // not C whitespace
+        public void Atoi_UsesCLocaleWhitespaceAndDigits(string text, uint expected)
+        {
+            Call("atoi", false, CString(text)).Should().Be(expected);
+        }
 }
 }

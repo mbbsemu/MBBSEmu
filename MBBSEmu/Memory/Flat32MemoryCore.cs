@@ -920,6 +920,23 @@ namespace MBBSEmu.Memory
         }
 
         /// <summary>
+        ///     Resizes a live heap block without moving it, when the new size fits its size class (HeapReAlloc with
+        ///     HEAP_REALLOC_IN_PLACE_ONLY). The block's contents are left as they are.
+        /// </summary>
+        public bool TryResizeInPlace(FarPtr ptr, uint newSize)
+        {
+            if (ptr == null || ptr.IsNull())
+                return false;
+
+            var addr = ptr.ToUInt32();
+            if (!_blockClassSizes.TryGetValue(addr, out var classSize) || Math.Max(newSize, 1u) > classSize)
+                return false;
+
+            _allocatedSizes[addr] = (int)Math.Max(newSize, 1u);
+            return true;
+        }
+
+        /// <summary>
         ///     Returns a heap block for reuse. Pointers that aren't live heap blocks (already freed, static data) are ignored
         /// </summary>
         public override void Free(FarPtr ptr)
