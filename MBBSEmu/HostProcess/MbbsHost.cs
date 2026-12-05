@@ -276,10 +276,12 @@ namespace MBBSEmu.HostProcess
                 catch (Exception e)
                 {
                     // Any failure (a DllMain that fails, a malformed PE32 image, NE/PE mixing, an import that won't
-                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later
+                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later. Only this entry
+                    // is dropped: a module already loaded under the same identifier (a duplicate entry) is left alone.
                     Logger.Error($"({m.ModuleIdentifier}) Unable to load module: {e.Message}; removing it");
-                    moduleConfigurations.RemoveAll(x => x.ModuleIdentifier == m.ModuleIdentifier);
-                    RemoveModuleArtifacts(m.ModuleIdentifier);
+                    moduleConfigurations.Remove(m);
+                    if (_modules.TryGetValue(m.ModuleIdentifier, out var registered) && ReferenceEquals(registered.ModuleConfig, m))
+                        RemoveModuleArtifacts(m.ModuleIdentifier);
                 }
             }
 

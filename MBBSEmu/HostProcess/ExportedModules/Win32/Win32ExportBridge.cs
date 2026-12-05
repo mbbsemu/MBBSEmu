@@ -65,7 +65,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         private readonly IMessageLogger _logger;
 
         private readonly Dictionary<uint, ThunkEntry> _thunks = new();
-        private readonly Dictionary<string, uint> _allocatedThunksByKey = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, uint> _allocatedThunksByKey = new(StringComparer.Ordinal); // export names are case-sensitive
         private readonly Dictionary<uint, uint> _tlsValues = new();
         private uint _nextTlsIndex = 1;
         private uint _lastError;
@@ -292,7 +292,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     {
                         var matches = imp.IsByOrdinal
                             ? exp.Ordinal == imp.Ordinal
-                            : string.Equals(exp.Name, imp.Name, StringComparison.OrdinalIgnoreCase);
+                            : string.Equals(exp.Name, imp.Name, StringComparison.Ordinal); // case-sensitive, as the Windows loader
                         if (!matches)
                             continue;
 

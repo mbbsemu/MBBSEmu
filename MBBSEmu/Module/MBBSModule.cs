@@ -447,14 +447,15 @@ namespace MBBSEmu.Module
         {
             ExecutionUnit executionUnit = null;
             var started = false;
+            // Captured before anything changes them, and restored in the outer finally however this execution ends
+            var savedExportedState = ExportedModuleDictionary.Values.OfType<ExportedModuleBase>()
+                .Select(m => (m, m.Registers, m.ActiveArgMap32, m.ModuleDll)).ToList();
             var depth = _executionDepth++;
             if (depth == 0)
                 LastExecutionCrashed = false;
             try
             {
                 var entryVa = entryPoint.ToUInt32();
-                var savedExportedState = ExportedModuleDictionary.Values.OfType<ExportedModuleBase>()
-                    .Select(m => (m, m.Registers, m.ActiveArgMap32, m.ModuleDll)).ToList();
                 for (ushort i = 0; i < ModuleDlls.Count; i++)
                 {
                     var dll = ModuleDlls[i];
@@ -487,15 +488,6 @@ namespace MBBSEmu.Module
                 finally
                 {
                     _activeExecutionUnits32.RemoveAt(_activeExecutionUnits32.Count - 1);
-
-                    // A nested execution re-pointed every exported module at its own CPU registers, argument map and DLL;
-                    // the import that made the nested call must carry on with its caller's
-                    foreach (var (exported, registers, argMap, moduleDll) in savedExportedState)
-                    {
-                        exported.Registers = registers;
-                        exported.ActiveArgMap32 = argMap;
-                        exported.ModuleDll = moduleDll;
-                    }
                 }
 
                 return resultRegisters;
@@ -537,6 +529,15 @@ namespace MBBSEmu.Module
             finally
             {
                 _executionDepth--;
+
+                // This execution re-pointed every exported module at its own CPU registers, argument map and DLL; the
+                // caller (e.g. an import that made a nested call) carries on with its own, even if setup threw
+                foreach (var (exported, registers, argMap, moduleDll) in savedExportedState)
+                {
+                    exported.Registers = registers;
+                    exported.ActiveArgMap32 = argMap;
+                    exported.ModuleDll = moduleDll;
+                }
 
                 // Back to the pool whether the run finished or crashed (Execute32 resets the CPU before each run)
                 if (executionUnit != null)

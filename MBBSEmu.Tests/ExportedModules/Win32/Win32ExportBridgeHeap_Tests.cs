@@ -630,5 +630,19 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Action call = () => _bridge.InvokeThunk(thunk, _cpu);
             call.Should().Throw<NotImplementedException>().WithMessage("*B.DLL!helper*");
         }
+
+        [Fact]
+        public void PeerDllExports_MatchByNameCaseSensitively()
+        {
+            var bytes = MBBSEmu.Resources.ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var pe = new PEFile(new MessageLogger(), "B.DLL", bytes) { FileName = "B.DLL", LoadedImageBase = 0x10100000 };
+            pe.Exports.Clear();
+            pe.Exports.Add(new PEExport { Name = "GetData", Rva = 0x1000 });
+            pe.Exports.Add(new PEExport { Name = "getdata", Rva = 0x2000 });
+            var dlls = new[] { new MBBSEmu.Module.MbbsDll(null, new MessageLogger()) { PeFile = pe } };
+
+            _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "getdata" }, dlls).Should().Be(0x10102000u);
+            _bridge.ResolveImport("b.dll", new PEImportEntry { Name = "GetData" }, dlls).Should().Be(0x10101000u, "DLL names still match ignoring case");
+        }
 }
 }
