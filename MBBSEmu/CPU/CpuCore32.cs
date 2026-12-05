@@ -207,16 +207,13 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Jecxz: if (Registers.ECX == 0) { Registers.EIP = GetBranchTarget(); return; } break;
                 case Mnemonic.Jcxz: if (Registers.CX == 0) { Registers.EIP = GetBranchTarget(); return; } break;
                 case Mnemonic.Loop:
-                    Registers.ECX--;
-                    if (Registers.ECX != 0) { Registers.EIP = GetBranchTarget(); return; }
+                    if (DecrementLoopCounter()) { Registers.EIP = GetBranchTarget(); return; }
                     break;
                 case Mnemonic.Loope:
-                    Registers.ECX--;
-                    if (Registers.ECX != 0 && Registers.ZeroFlag) { Registers.EIP = GetBranchTarget(); return; }
+                    if (DecrementLoopCounter() && Registers.ZeroFlag) { Registers.EIP = GetBranchTarget(); return; }
                     break;
                 case Mnemonic.Loopne:
-                    Registers.ECX--;
-                    if (Registers.ECX != 0 && !Registers.ZeroFlag) { Registers.EIP = GetBranchTarget(); return; }
+                    if (DecrementLoopCounter() && !Registers.ZeroFlag) { Registers.EIP = GetBranchTarget(); return; }
                     break;
 
                 // --- Data Movement ---
@@ -663,6 +660,17 @@ namespace MBBSEmu.CPU
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        /// <summary>
+        ///     LOOP/LOOPE/LOOPNE counter: CX with a 16-bit address size (67h prefix), ECX otherwise. Returns counter != 0.
+        /// </summary>
+        private bool DecrementLoopCounter()
+        {
+            if (_ins.Code is Code.Loop_rel8_16_CX or Code.Loop_rel8_32_CX or Code.Loope_rel8_16_CX or Code.Loope_rel8_32_CX
+                or Code.Loopne_rel8_16_CX or Code.Loopne_rel8_32_CX)
+                return --Registers.CX != 0;
+            return --Registers.ECX != 0;
+        }
+
         private uint GetBranchTarget()
         {
             var kind = _ins.Op0Kind;

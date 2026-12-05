@@ -1106,13 +1106,17 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 return newPtr; // on failure the old block stays valid
 
             var oldSize = _memory.GetAllocatedMemorySize(FarPtr.FromUInt32(oldPtr));
-            var copyLen = oldSize >= 0 ? Math.Min((uint)oldSize, newSize) : newSize;
-            for (uint i = 0; i < copyLen; i++)
+            if (oldSize < 0)
             {
-                //Unknown old block size: stop at unmapped memory rather than fault
-                if (oldSize < 0 && !_memory.HasPage((ushort)((oldPtr + i) >> 16))) break;
-                _memory.SetByte32(newPtr + i, _memory.GetByte32(oldPtr + i));
+                // Not a live heap block (static data, or already freed): its size is unknown, so nothing can be copied
+                // safely; the module gets a fresh (zeroed) block
+                _logger?.Warn($"({_module?.ModuleIdentifier}) realloc of 0x{oldPtr:X8}, which isn't a live heap block; nothing copied");
+                return newPtr;
             }
+
+            var copyLen = Math.Min((uint)oldSize, newSize);
+            if (copyLen > 0)
+                _memory.CopyBytes32(newPtr, oldPtr, (int)copyLen);
 
             _memory.Free(FarPtr.FromUInt32(oldPtr));
             return newPtr;

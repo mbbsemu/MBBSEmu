@@ -72,5 +72,23 @@ namespace MBBSEmu.Tests.Memory
             pe.RvaToFileOffset(sec.VirtualAddress).Should().Be((int)sec.PointerToRawData);
             pe.RvaToFileOffset(sec.VirtualAddress + sec.SizeOfRawData).Should().Be(-1);
         }
-    }
+
+        [Fact]
+        public void CrossPageWrite_IntoUnmappedPage_WritesNothing()
+        {
+            _memory.EnsureRange(0x20010000, 0x10000); // 0x2002 page stays unmapped
+            _memory.SetWord32(0x2001FFFC, 0x1111);
+            _memory.SetWord32(0x2001FFFE, 0x2222);
+
+            Action dword = () => _memory.SetDWord32(0x2001FFFE, 0xAABBCCDD);
+            Action qword = () => _memory.SetQWord32(0x2001FFFC, 0x1122334455667788);
+            Action word = () => _memory.SetWord32(0x2001FFFF, 0xEEFF);
+
+            dword.Should().Throw<AccessViolationException>();
+            qword.Should().Throw<AccessViolationException>();
+            word.Should().Throw<AccessViolationException>();
+            _memory.GetWord32(0x2001FFFC).Should().Be(0x1111);
+            _memory.GetWord32(0x2001FFFE).Should().Be(0x2222);
+        }
+}
 }

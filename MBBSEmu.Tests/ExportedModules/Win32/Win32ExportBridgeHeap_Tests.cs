@@ -428,5 +428,18 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("sscanf", false, CString(input), CString(format), v).Should().Be(1u);
             _memory.GetDWord32(v).Should().Be(expected);
         }
+
+        [Fact]
+        public void Realloc_OfPointerThatIsntAHeapBlock_CopiesNothing()
+        {
+            var block = Call("malloc", false, 64);
+            _memory.FillBytes32(block, 64, 0x5A);
+            var interior = block + 8; // not the start of a live block
+
+            var result = Call("realloc", false, interior, 4096);
+            result.Should().NotBe(0u);
+            _memory.GetBytes32(result, 4096).ToArray().Should().OnlyContain(b => b == 0);
+            Call("malloc", false, 64).Should().NotBe(block, "the original block wasn't freed");
+        }
 }
 }

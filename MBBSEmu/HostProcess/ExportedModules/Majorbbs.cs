@@ -1897,7 +1897,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var destinationPointer = GetParameterPointer(0);
             var sourcePointer = GetParameterPointer(2);
-            var destinationBufferLength = GetParameter(4);
+            var destinationBufferLength = GetParameterSize(4);
 
             var stringLength = Module.Memory.GetString(destinationPointer, true).Length;
 
@@ -3282,7 +3282,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var destinationPointer = GetParameterPointer(0);
             var source = GetParameterStringSpan(2);
-            var numberOfBytesToCopy = GetParameter(4);
+            var numberOfBytesToCopy = GetParameterSize(4);
 
             Registers.SetPointer(destinationPointer);
 
@@ -4977,7 +4977,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var sourcePointer = GetParameterPointer(0);
             var destinationPointer = GetParameterPointer(2);
-            var bytesToMove = GetParameter(4);
+            var bytesToMove = GetParameterSize(4);
 
             //Cast to array as the write can overlap and overwrite, mucking up the span read
             var sourceData = Module.Memory.GetArray(sourcePointer, bytesToMove);
@@ -6732,7 +6732,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var destinationPointer = GetParameterPointer(0);
             var sourcePointer = GetParameterPointer(2);
-            var bytesToMove = GetParameter(4);
+            var bytesToMove = GetParameterSize(4);
 
             //Check to see if it's an unmapped ordinal or function pointer to an exported function
             if (sourcePointer.Segment >= 0xFF00)

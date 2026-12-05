@@ -210,10 +210,22 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 return GetParameter(parameterOrdinal);
 
             var value = Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal));
-            if (value > ushort.MaxValue && (int)value < short.MinValue)
+            if (!TryNarrowSize(value, out var size))
                 throw new ArgumentOutOfRangeException(nameof(parameterOrdinal),
                     $"Size/count argument {parameterOrdinal} is 0x{value:X8}, which doesn't fit the 16-bit host routine");
-            return (ushort)value;
+            return size;
+        }
+
+        /// <summary>
+        ///     Narrows a 32-bit int size/count to 16 bits when it fits: 0..0xFFFF, or a negative value -32768..-1 (whose low
+        ///     word is what a 16-bit caller would have passed)
+        /// </summary>
+        internal static bool TryNarrowSize(uint value, out ushort size)
+        {
+            size = (ushort)value;
+            var fitsUnsigned = value <= ushort.MaxValue;
+            var fitsSignedNegative = (int)value < 0 && (int)value >= short.MinValue;
+            return fitsUnsigned || fitsSignedNegative;
         }
 
         /// <summary>

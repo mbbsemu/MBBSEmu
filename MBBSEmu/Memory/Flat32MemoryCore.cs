@@ -392,6 +392,7 @@ namespace MBBSEmu.Memory
                 return;
             }
 
+            GetPageForAccess(address + 1); // fault (or commit a stack page) before writing anything
             SetByte32(address, (byte)value);
             SetByte32(address + 1, (byte)(value >> 8));
         }
@@ -424,6 +425,7 @@ namespace MBBSEmu.Memory
                 return;
             }
 
+            GetPageForAccess(address + 3); // fault (or commit a stack page) before writing anything
             SetByte32(address, (byte)value);
             SetByte32(address + 1, (byte)(value >> 8));
             SetByte32(address + 2, (byte)(value >> 16));
@@ -455,6 +457,7 @@ namespace MBBSEmu.Memory
                 return;
             }
 
+            GetPageForAccess(address + 7); // fault (or commit a stack page) before writing anything
             SetDWord32(address, (uint)value);
             SetDWord32(address + 4, (uint)(value >> 32));
         }
