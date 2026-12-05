@@ -149,11 +149,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
         /// <summary>
         ///     WGSERVER.EXE data exports by name (for import libraries that bind by name), mapped to the same host
-        ///     variables as the ordinals in <see cref="WgServerVariables"/>. BGNEDT_PTR isn't listed: "bgnedt" is also a
-        ///     function name, so binding it as data by name would be ambiguous.
+        ///     variables as the ordinals in <see cref="WgServerVariables"/>. bgnedt is data too: a hookable function
+        ///     pointer variable (ordinal 290 -> BGNEDT_PTR, which holds the bridge's bgnedt thunk), not a function export.
         /// </summary>
         private static readonly Dictionary<string, string> WgServerVariablesByName = new(StringComparer.OrdinalIgnoreCase)
         {
+            { "bgnedt", "BGNEDT_PTR" },
             { "fsdscb", "*FSDSCB" },
             { "inplen", "INPLEN" },
             { "input",  "INPUT" },

@@ -1647,6 +1647,11 @@ namespace MBBSEmu.HostProcess
         }
 
         /// <summary>
+        ///     The exported libraries GetFunctions creates per module (its "{id}-{LIBRARY}" keys)
+        /// </summary>
+        private static readonly string[] ExportedLibraryNames = { "MAJORBBS", "GALGSBL", "PHAPI", "GALME", "DOSCALLS", "GALMSG" };
+
+        /// <summary>
         ///     Returns the specified Exported Module for the specified MajorBBS Module
         ///
         ///     Each Module gets its own copy of the Exported Modules, this module keeps track
@@ -1655,10 +1660,6 @@ namespace MBBSEmu.HostProcess
         /// <param name="module"></param>
         /// <param name="exportedModule"></param>
         /// <returns></returns>
-        /// <summary>
-        ///     The exported libraries GetFunctions creates per module (its "{id}-{LIBRARY}" keys)
-        /// </summary>
-        private static readonly string[] ExportedLibraryNames = { "MAJORBBS", "GALGSBL", "PHAPI", "GALME", "DOSCALLS", "GALMSG" };
 
         private IExportedModule GetFunctions(MbbsModule module, string exportedModule)
         {

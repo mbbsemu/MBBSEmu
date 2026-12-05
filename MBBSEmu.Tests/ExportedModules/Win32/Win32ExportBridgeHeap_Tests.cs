@@ -649,6 +649,7 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
         [InlineData("usrnum", "USRNUM")]
         [InlineData("NTERMS", "NTERMS")]
         [InlineData("usrptr", "*USRPTR32")]
+        [InlineData("bgnedt", "BGNEDT_PTR")]
         public void WgServerDataImportByName_BindsTheVariablesAddress(string importName, string variable)
         {
             var expected = _memory.AllocateVariable(variable, 4).ToUInt32();

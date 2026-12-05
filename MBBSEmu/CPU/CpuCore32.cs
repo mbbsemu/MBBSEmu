@@ -1139,11 +1139,17 @@ namespace MBBSEmu.CPU
 
         private void Op_Cmov(bool cond)
         {
-            if (!cond) return;
+            // The source is always read, as on hardware: a bad address faults even when the move isn't taken
             if (GetOpSize(0) == 2)
-                WriteOp16(0, ReadOp16(1));
+            {
+                var value = ReadOp16(1);
+                if (cond) WriteOp16(0, value);
+            }
             else
-                WriteOp32(0, ReadOp32(1));
+            {
+                var value = ReadOp32(1);
+                if (cond) WriteOp32(0, value);
+            }
         }
 
         // *** Stack Handlers ***

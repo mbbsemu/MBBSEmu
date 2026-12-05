@@ -1004,20 +1004,12 @@ namespace MBBSEmu.CPU
                                 break;
                             }
 
-                            if (op2 >= 0x40 && op2 <= 0x4F) // CMOVcc r32, r/m32 (source only read when taken, like Tick)
+                            if (op2 >= 0x40 && op2 <= 0x4F) // CMOVcc r32, r/m32: source always read (faults even when not taken), like Tick
                             {
                                 modrm = c[p++];
-                                if (modrm >= 0xC0)
-                                {
-                                    if (Condition(op2 & 0xF))
-                                        g[(modrm >> 3) & 7] = g[modrm & 7];
-                                }
-                                else
-                                {
-                                    ea = Ea32(c, ref p, g, modrm);
-                                    if (Condition(op2 & 0xF))
-                                        g[(modrm >> 3) & 7] = mem.GetDWord32(ea);
-                                }
+                                v32 = modrm >= 0xC0 ? g[modrm & 7] : mem.GetDWord32(Ea32(c, ref p, g, modrm));
+                                if (Condition(op2 & 0xF))
+                                    g[(modrm >> 3) & 7] = v32;
                                 break;
                             }
 
