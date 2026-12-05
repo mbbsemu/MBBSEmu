@@ -210,5 +210,40 @@ namespace MBBSEmu.Tests.Memory
 
             _memory.GetInstruction32(0x00000000).Immediate32.Should().Be(2u);
         }
-    }
+
+        [Fact]
+        public void CallThroughNullPointer_IsAnAccessViolation()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, Assemble(a => { a.xor(eax, eax); a.call(eax); a.ret(); }));
+
+            Action run = () => Run();
+            run.Should().Throw<AccessViolationException>().WithMessage("*0x00000000*");
+        }
+
+        [Fact]
+        public void InstructionRunningIntoUnmappedPage_IsAnAccessViolation()
+        {
+            const uint addr = 0x1000FFFE;
+            _memory.EnsureRange(0x10000000, 0x10000);
+            var bytes = Assemble(a => { a.mov(eax, 0x12345678); }, addr);
+            _memory.SetBytes32(addr, bytes.AsSpan(0, 2)); // the rest would be in the unmapped next page
+
+            var cpu = new CpuCore32(new MessageLogger());
+            cpu.Reset(_memory, null, null, null);
+            cpu.PushDWord(Flat32MemoryCore.HALT_SENTINEL);
+            cpu.Registers.EIP = addr;
+            Action run = () => cpu.Run();
+            run.Should().Throw<AccessViolationException>();
+        }
+
+        [Fact]
+        public void UnsupportedOpcode_IsStillReportedAsUnimplemented()
+        {
+            _memory.EnsureRange(CodeBase, 0x100);
+            _memory.SetBytes32(CodeBase, new byte[] { 0x0F, 0x0B }); // UD2
+            Action run = () => Run();
+            run.Should().Throw<NotImplementedException>();
+        }
+}
 }

@@ -378,7 +378,8 @@ namespace MBBSEmu.CPU
         ///     have run. Returns the number executed; registers, EIP and InstructionCounter are written back on exit,
         ///     including when an exception (e.g. an unmapped memory access) escapes, with EIP on the faulting instruction.
         /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        // No AggressiveOptimization (it opts out of tiering and Dynamic PGO, per MBBSEmu/CLAUDE.md); A/B benchmarks of
+        // ExecuteFast with and without it measured no difference
         private long ExecuteFast(long maxInstructions)
         {
             var pages = _pages;

@@ -269,6 +269,15 @@ namespace MBBSEmu.HostProcess
             //Load Modules; one whose initialization fails (e.g. a 32-bit DllMain) is left out rather than stopping startup
             foreach (var m in moduleConfigurations.ToList())
             {
+                // A second entry for an identifier that's already loaded is skipped (as LoadModuleNow reports
+                // AlreadyLoaded): loading it would replace, and on failure remove, the working module
+                if (_modules.ContainsKey(m.ModuleIdentifier))
+                {
+                    Logger.Error($"({m.ModuleIdentifier}) Duplicate module entry ignored: a module with this identifier is already loaded");
+                    moduleConfigurations.Remove(m);
+                    continue;
+                }
+
                 try
                 {
                     AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
@@ -276,12 +285,11 @@ namespace MBBSEmu.HostProcess
                 catch (Exception e)
                 {
                     // Any failure (a DllMain that fails, a malformed PE32 image, NE/PE mixing, an import that won't
-                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later. Only this entry
-                    // is dropped: a module already loaded under the same identifier (a duplicate entry) is left alone.
+                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later. Duplicates were
+                    // skipped above, so anything registered under this identifier is the instance that failed.
                     Logger.Error($"({m.ModuleIdentifier}) Unable to load module: {e.Message}; removing it");
                     moduleConfigurations.Remove(m);
-                    if (_modules.TryGetValue(m.ModuleIdentifier, out var registered) && ReferenceEquals(registered.ModuleConfig, m))
-                        RemoveModuleArtifacts(m.ModuleIdentifier);
+                    RemoveModuleArtifacts(m.ModuleIdentifier);
                 }
             }
 

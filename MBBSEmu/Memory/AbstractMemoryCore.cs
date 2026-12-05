@@ -44,8 +44,17 @@ namespace MBBSEmu.Memory
         ///     Registers an already allocated block under a variable name (for allocations larger than AllocateVariable's
         ///     ushort size), optionally declaring a "*name" pointer variable to it
         /// </summary>
+        /// <summary>
+        ///     Called for every block allocated as a host variable, so memory cores that share their heap with module
+        ///     allocations can keep a module from freeing it
+        /// </summary>
+        protected virtual void OnHostVariableAllocated(FarPtr pointer)
+        {
+        }
+
         protected void RegisterVariable(string name, FarPtr pointer, bool declarePointer)
         {
+            OnHostVariableAllocated(pointer);
             _variablePointerDictionary[name] = pointer;
             if (declarePointer)
             {
@@ -71,6 +80,7 @@ namespace MBBSEmu.Memory
 
             var newPointer = Malloc(size);
             (this as IMemoryCore).SetZero(newPointer, size);
+            OnHostVariableAllocated(newPointer);
 
             if (declarePointer && string.IsNullOrEmpty(name))
                 throw new ArgumentException("Unsupported operation, declaring pointer type for NULL named variable");

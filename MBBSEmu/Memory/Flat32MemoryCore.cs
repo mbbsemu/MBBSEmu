@@ -59,6 +59,13 @@ namespace MBBSEmu.Memory
         private readonly Dictionary<uint, Stack<uint>> _freeBlocks = new();
 
         /// <summary>
+        ///     Heap blocks the host allocated for its own variables; a module's free/realloc must not release them
+        /// </summary>
+        private readonly HashSet<uint> _hostOwnedBlocks = new();
+
+        protected override void OnHostVariableAllocated(FarPtr pointer) => _hostOwnedBlocks.Add(pointer.ToUInt32());
+
+        /// <summary>
         ///     64KB pages occupied by mapped PE images, which the heap's bump pointer must skip
         /// </summary>
         private readonly bool[] _imagePages = new bool[0x10000];
@@ -682,6 +689,15 @@ namespace MBBSEmu.Memory
             _decoder.IP = eip;
             _decoder.Decode(out var instruction);
 
+            // Executing an unmapped page (a NULL or stale function pointer) is an access violation, not an unsupported
+            // opcode. (An instruction that only runs into an unmapped page decodes as INVALID, uncached; CpuCore32
+            // reports that case as an access violation too.)
+            if (_pages[eip >> 16] == null)
+            {
+                ClearCachedInstruction(eip);
+                throw new AccessViolationException($"Execution of unmapped 32-bit memory at 0x{eip:X8}");
+            }
+
             // Don't cache an invalid decode or one that ran off mapped memory; also clear any stale entry (e.g. via Recompile)
             if (instruction.Length == 0 || instruction.IsInvalid || _decoder.LastError != DecoderError.None || _pages[eip >> 16] == null)
             {
@@ -945,7 +961,7 @@ namespace MBBSEmu.Memory
                 return false;
 
             var addr = ptr.ToUInt32();
-            if (!_blockClassSizes.TryGetValue(addr, out var classSize) || Math.Max(newSize, 1u) > classSize)
+            if (_hostOwnedBlocks.Contains(addr) || !_blockClassSizes.TryGetValue(addr, out var classSize) || Math.Max(newSize, 1u) > classSize)
                 return false;
 
             _allocatedSizes[addr] = (int)Math.Max(newSize, 1u);
@@ -961,6 +977,14 @@ namespace MBBSEmu.Memory
                 return;
 
             var addr = ptr.ToUInt32();
+            if (_hostOwnedBlocks.Contains(addr))
+            {
+                // A host variable (PRFBUF, USER32, a getmsg/l2as result buffer, ...): the host keeps using it, so handing
+                // it back out would let later allocations overlap host data
+                _logger?.Warn($"Ignoring free of host-owned 32-bit block 0x{addr:X8}");
+                return;
+            }
+
             if (!_blockClassSizes.Remove(addr, out var classSize))
                 return;
 
@@ -989,6 +1013,7 @@ namespace MBBSEmu.Memory
             _allocatedSizes.Clear();
             _blockClassSizes.Clear();
             _freeBlocks.Clear();
+            _hostOwnedBlocks.Clear();
             Array.Clear(_imagePages);
             _bigMemoryBlocks.Clear();
             Array.Clear(_decodeCache, 0, _decodeCache.Length);

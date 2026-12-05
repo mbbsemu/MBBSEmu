@@ -314,5 +314,20 @@ namespace MBBSEmu.Tests.Memory
             Action map = () => memory.MapPEImage(pe);
             map.Should().Throw<System.IO.InvalidDataException>().WithMessage("*type 4*");
         }
+
+        [Fact]
+        public void Free_OfAHostVariable_IsIgnored()
+        {
+            var memory = new Flat32MemoryCore(_logger);
+            var hostBuffer = memory.AllocateVariable("HOSTBUF", 64);
+            var large = memory.AllocateLargeVariable("HOSTBIG", 0x20000);
+
+            memory.Free(hostBuffer);
+            memory.Free(large);
+            memory.TryResizeInPlace(hostBuffer, 8).Should().BeFalse();
+
+            memory.Malloc(64).ToUInt32().Should().NotBe(hostBuffer.ToUInt32(), "a host buffer must never be handed back out");
+            memory.Malloc(0x20000).ToUInt32().Should().NotBe(large.ToUInt32());
+        }
 }
 }
