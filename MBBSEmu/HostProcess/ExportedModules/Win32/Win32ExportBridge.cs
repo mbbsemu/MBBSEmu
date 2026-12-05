@@ -372,8 +372,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     return GetOrCreateThunk("WGSERVER.EXE!#1334:user", regs =>
                     {
-                        var chn = (ushort)_memory.GetDWord32(regs.ESP + 4u);
-                        regs.EAX = _majorbbs.GetUser32Pointer(chn).ToUInt32();
+                        regs.EAX = UserRecordPointer((int)_memory.GetDWord32(regs.ESP + 4u));
                         return 0;
                     });
                 }
@@ -390,8 +389,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 {
                     return GetOrCreateThunk("WGSERVER.EXE!user", regs =>
                     {
-                        var chn = (ushort)_memory.GetDWord32(regs.ESP + 4u);
-                        regs.EAX = _majorbbs.GetUser32Pointer(chn).ToUInt32();
+                        regs.EAX = UserRecordPointer((int)_memory.GetDWord32(regs.ESP + 4u));
                         return 0;
                     });
                 }
@@ -1247,6 +1245,21 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         ///     Runs the process-wide atexit handlers (_crt_atexit) once, after every DLL has been detached
         /// </summary>
         public void RunProcessExitHandlers() => RunExitHandlers(_processExitHandlers);
+
+        /// <summary>
+        ///     WG32 struct user *user(int chn): the channel's USER32 record, or NULL for a channel outside 0..nterms-1 (a
+        ///     pointer past the array would let the module write into whatever host block follows it)
+        /// </summary>
+        private uint UserRecordPointer(int channel)
+        {
+            if (channel < 0 || channel >= _majorbbs.UserRecordCount)
+            {
+                _logger.Warn($"({_module?.ModuleIdentifier}) user({channel}) is outside 0..{_majorbbs.UserRecordCount - 1}; returning NULL");
+                return 0;
+            }
+
+            return _majorbbs.GetUser32Pointer((ushort)channel).ToUInt32();
+        }
 
         private uint AllocateHeap32(uint bytes)
         {

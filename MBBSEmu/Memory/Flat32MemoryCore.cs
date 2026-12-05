@@ -321,6 +321,13 @@ namespace MBBSEmu.Memory
             var delta = loadBase - peFile.ImageBase;
             if (delta != 0)
             {
+                // Rebasing needs relocations: an image linked /FIXED (IMAGE_FILE_RELOCS_STRIPPED) or without a .reloc
+                // section would run with every absolute address still pointing at its preferred base
+                const ushort IMAGE_FILE_RELOCS_STRIPPED = 0x0001;
+                if ((peFile.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0 || peFile.BaseRelocations.Count == 0)
+                    throw new InvalidDataException(
+                        $"PE32 image {peFile.FileName} can't load at its preferred base 0x{peFile.ImageBase:X8} and has no relocations to rebase it to 0x{loadBase:X8}");
+
                 foreach (var reloc in peFile.BaseRelocations)
                 {
                     var width = reloc.Type switch

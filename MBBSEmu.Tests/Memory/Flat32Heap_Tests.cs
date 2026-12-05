@@ -329,5 +329,18 @@ namespace MBBSEmu.Tests.Memory
             memory.Malloc(64).ToUInt32().Should().NotBe(hostBuffer.ToUInt32(), "a host buffer must never be handed back out");
             memory.Malloc(0x20000).ToUInt32().Should().NotBe(large.ToUInt32());
         }
+
+        [Fact]
+        public void MapPEImage_RebaseWithoutRelocations_FailsTheLoad()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var memory = new Flat32MemoryCore(_logger);
+            memory.MapPEImage(new PEFile(_logger, "FIRST.DLL", bytes)); // takes the preferred base
+
+            var pe = new PEFile(_logger, "FIXED.DLL", bytes);
+            pe.BaseRelocations.Clear(); // as if linked /FIXED
+            Action map = () => memory.MapPEImage(pe);
+            map.Should().Throw<System.IO.InvalidDataException>().WithMessage("*no relocations*");
+        }
 }
 }

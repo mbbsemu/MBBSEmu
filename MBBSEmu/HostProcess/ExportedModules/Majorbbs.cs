@@ -3432,6 +3432,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
         /// </summary>
         private ReadOnlySpan<byte> rsmodes => Module.Memory.GetVariablePointer("*RSMODES").Data;
 
+        /// <summary>
+        ///     Number of USER/USER32 records (channels 0..BBSChannels)
+        /// </summary>
+        internal int UserRecordCount => _configuration.BBSChannels + 1;
+
         internal FarPtr GetUser32Pointer(ushort channel)
         {
             var basePtr = Module.Memory.GetVariablePointer("USER32");
