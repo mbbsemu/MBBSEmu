@@ -90,5 +90,18 @@ namespace MBBSEmu.Tests.Memory
             _memory.GetWord32(0x2001FFFC).Should().Be(0x1111);
             _memory.GetWord32(0x2001FFFE).Should().Be(0x2222);
         }
+
+        [Fact]
+        public void PEFile_DependencyDllNames_IncludeForwarderTargets()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL");
+            var pe = new PEFile(new MessageLogger(), "MBBSEMU32.DLL", bytes);
+            pe.Exports.Add(new PEExport { Name = "helper", Forwarder = "HELPER.realHelper" });
+            pe.Exports.Add(new PEExport { Name = "again", Forwarder = "helper.#3" });
+
+            var deps = pe.DependencyDllNames.ToList();
+            deps.Should().Contain(d => d.Equals("KERNEL32.dll", StringComparison.OrdinalIgnoreCase));
+            deps.Count(d => d.Equals("HELPER.dll", StringComparison.OrdinalIgnoreCase)).Should().Be(1);
+        }
 }
 }

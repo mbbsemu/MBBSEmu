@@ -158,10 +158,17 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         /// </summary>
         private const ulong PerformanceFrequency = 10_000_000;
 
+        private readonly ulong _tickBaseMilliseconds;
+
+        private double ElapsedMilliseconds => _tickBaseMilliseconds + _clock.CurrentTick * 1000.0;
+
         public Win32ExportBridge(MbbsModule module, Flat32MemoryCore memory, Majorbbs majorbbs, Galgsbl galgsbl, IMessageLogger logger,
             IClock clock = null)
         {
             _clock = clock ?? new SystemClock();
+            // GetTickCount counts from system boot: with the real clock, start from the host's uptime (an injected test
+            // clock stays deterministic from 0), so a module seeding rand() from it doesn't get near-identical seeds
+            _tickBaseMilliseconds = _clock is SystemClock ? (ulong)Environment.TickCount64 : 0;
             _module = module;
             _memory = memory;
             _majorbbs = majorbbs;
@@ -248,7 +255,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         /// </summary>
         private const int MaxForwarderDepth = 8;
 
-        internal uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls, int forwardDepth = 0)
+        internal uint ResolveImport(string dllName, PEImportEntry imp, IReadOnlyList<MbbsDll> moduleDlls, int forwardDepth = 0,
+            string forwardedFrom = null)
         {
             var dll = dllName.ToUpperInvariant();
 
@@ -300,7 +308,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                                 var target = symbol.StartsWith('#') && ushort.TryParse(symbol[1..], out var ordinal)
                                     ? new PEImportEntry { IsByOrdinal = true, Ordinal = ordinal }
                                     : new PEImportEntry { Name = symbol };
-                                return ResolveImport(targetDll, target, moduleDlls, forwardDepth + 1);
+                                var requested = imp.IsByOrdinal ? $"{dllName}!#{imp.Ordinal}" : $"{dllName}!{imp.Name}";
+                                return ResolveImport(targetDll, target, moduleDlls, forwardDepth + 1, forwardedFrom ?? requested);
                             }
                         }
                     }
@@ -308,6 +317,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
 
             var label = imp.IsByOrdinal ? $"{dllName}!#{imp.Ordinal}" : $"{dllName}!{imp.Name}";
+            if (forwardedFrom != null)
+                label += $" (forwarded from {forwardedFrom})";
             _logger.Warn($"({_module?.ModuleIdentifier}) Unresolved PE32 import: {label}");
 
             // System DLLs (USER32, ADVAPI32, WS2_32, ...) are stdcall: returning without popping the arguments would leave
@@ -508,7 +519,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var ptr = _memory.GetDWord32(regs.ESP + 4u);
                     if (ptr != 0)
                     {
-                        var ts = (ulong)(_clock.CurrentTick * PerformanceFrequency);
+                        var ts = (ulong)(ElapsedMilliseconds * (PerformanceFrequency / 1000));
                         _memory.SetDWord32(ptr, (uint)(ts & 0xFFFFFFFF));
                         _memory.SetDWord32(ptr + 4u, (uint)(ts >> 32));
                     }
@@ -540,7 +551,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 },
                 "GetTickCount" => regs =>
                 {
-                    regs.EAX = unchecked((uint)(ulong)(_clock.CurrentTick * 1000.0)); // milliseconds, wrapping like GetTickCount
+                    regs.EAX = unchecked((uint)(ulong)ElapsedMilliseconds); // milliseconds since boot, wrapping like GetTickCount
                     return 0;
                 },
                 "GetLastError" => regs =>
@@ -1075,10 +1086,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var table = _memory.GetDWord32(regs.ESP + 4u);
                     if (table != 0)
                     {
-                        // Empty initialized table: first == last == end == sentinel (0xFFFFFFFF)
-                        _memory.SetDWord32(table, 0xFFFFFFFF);
-                        _memory.SetDWord32(table + 4u, 0xFFFFFFFF);
-                        _memory.SetDWord32(table + 8u, 0xFFFFFFFF);
+                        // Empty initialized table, as the UCRT leaves it: first == last == end == EncodePointer(nullptr) (0 here,
+                        // EncodePointer being the identity). vcruntime's _onexit reads first == -1 as "no module table, use
+                        // _crt_atexit", so the old 0xFFFFFFFF sentinel sent a DLL's atexit handlers to the process-wide list.
+                        _memory.SetDWord32(table, 0);
+                        _memory.SetDWord32(table + 4u, 0);
+                        _memory.SetDWord32(table + 8u, 0);
                     }
                     regs.EAX = 0;
                     return 0;
@@ -1172,7 +1185,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             var toRun = handlers.ToArray();
             handlers.Clear();
             for (var i = toRun.Length - 1; i >= 0; i--)
+            {
                 ExecuteRoutine(toRun[i]);
+                if (_module?.Crashed == true)
+                    break; // the module's state can't be trusted any more
+            }
         }
 
         /// <summary>

@@ -544,5 +544,43 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             var loopThunk = _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "loop" }, dlls);
             loopThunk.Should().BeGreaterThanOrEqualTo(Flat32MemoryCore.THUNK_BASE);
         }
+
+        [Fact]
+        public void InitializeOnexitTable_LeavesTheEmptyEncodedNullState()
+        {
+            var table = _memory.Malloc(12).ToUInt32();
+            _memory.FillBytes32(table, 12, 0xFF);
+            Call("_initialize_onexit_table", false, table).Should().Be(0u);
+            _memory.GetBytes32(table, 12).ToArray().Should().OnlyContain(b => b == 0,
+                "first == -1 would make vcruntime's _onexit use the process-wide table instead of the DLL's");
+        }
+
+        [Fact]
+        public void GetTickCount_WithTheRealClock_CountsFromSystemBoot()
+        {
+            var before = unchecked((uint)Environment.TickCount64);
+            var bridge = new Win32ExportBridge(null, _memory, null, null, new MessageLogger());
+            var thunk = bridge.ResolveKernel32Import(new PEImportEntry { Name = "GetTickCount" });
+            _cpu.Reset32(Flat32MemoryCore.STACK_TOP);
+            _cpu.PushDWord(0xDEADBEEF);
+            bridge.InvokeThunk(thunk, _cpu);
+
+            unchecked(_cpu.Registers.EAX - before).Should().BeLessThan(5000u, "it's the host's uptime, not time since the bridge was created");
+        }
+
+        [Fact]
+        public void UnresolvedForwarder_NamesTheImportThatWasRequested()
+        {
+            var bytes = MBBSEmu.Resources.ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var pe = new PEFile(new MessageLogger(), "B.DLL", bytes) { FileName = "B.DLL", LoadedImageBase = 0x10100000 };
+            pe.Exports.Clear();
+            pe.Exports.Add(new PEExport { Name = "helper", Forwarder = "NTDLL.RtlAllocateHeap" });
+            var dlls = new[] { new MBBSEmu.Module.MbbsDll(null, new MessageLogger()) { PeFile = pe } };
+
+            var thunk = _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "helper" }, dlls);
+            _cpu.Reset32(Flat32MemoryCore.STACK_TOP);
+            Action call = () => _bridge.InvokeThunk(thunk, _cpu);
+            call.Should().Throw<NotImplementedException>().WithMessage("*NTDLL.dll!RtlAllocateHeap*forwarded from B.DLL!helper*");
+        }
 }
 }

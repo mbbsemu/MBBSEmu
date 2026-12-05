@@ -1,6 +1,7 @@
 using MBBSEmu.Logging;
 using MBBSEmu.Util;
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -80,6 +81,14 @@ namespace MBBSEmu.Disassembler
         public PEDataDirectory[] DataDirectories { get; private set; }
         public List<PESection> Sections { get; private set; } = new();
         public List<PEExport> Exports { get; private set; } = new();
+
+        /// <summary>
+        ///     DLL names this image depends on: its imports, plus the DLLs its export forwarders ("C.symbol") point at
+        /// </summary>
+        public IEnumerable<string> DependencyDllNames => Imports.Select(i => i.DllName)
+            .Concat(Exports.Where(e => !string.IsNullOrEmpty(e.Forwarder) && e.Forwarder.LastIndexOf('.') > 0)
+                .Select(e => e.Forwarder[..e.Forwarder.LastIndexOf('.')] + ".dll"))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
         public List<PEImportModule> Imports { get; private set; } = new();
         public List<PEBaseRelocation> BaseRelocations { get; private set; } = new();
 

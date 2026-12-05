@@ -56,6 +56,17 @@ namespace MBBSEmu.Module
         /// </summary>
         public bool Is32Bit => MainModuleDll?.Is32Bit == true;
 
+        /// <summary>
+        ///     Set when an execution of this module crashed (crash report saved). Distinguishes a crashed module from one a
+        ///     sysop disabled, which still needs its 32-bit DLLs detached at shutdown.
+        /// </summary>
+        public bool Crashed { get; private set; }
+
+        /// <summary>
+        ///     Set once every 32-bit DLL's DllMain(DLL_PROCESS_ATTACH) succeeded, so they're owed a DLL_PROCESS_DETACH
+        /// </summary>
+        public bool Pe32Attached { get; set; }
+
         private int _executionDepth;
 
         /// <summary>
@@ -404,6 +415,7 @@ namespace MBBSEmu.Module
             {
                 //Set Module Status to Disabled
                 ModuleConfig.ModuleEnabled = false;
+                Crashed = true;
 
                 //Grab the Registers from the Execution Unit
                 var registers = executionUnit?.ModuleCpuRegisters;
@@ -503,6 +515,7 @@ namespace MBBSEmu.Module
             {
                 LastExecutionCrashed = true;
                 ModuleConfig.ModuleEnabled = false;
+                Crashed = true;
                 // A unit taken from the pool still holds its previous run's registers until this run starts
                 var registers = started ? executionUnit?.ModuleCpuRegisters : null;
                 var crashReport = new CrashReport(this, registers, e);
@@ -555,9 +568,9 @@ namespace MBBSEmu.Module
                 ModuleDlls.Add(requiredDll);
                 _logger.Info($"Loaded 32-bit PE32 DLL {dllToLoad}");
 
-                foreach (var importMod in requiredDll.PeFile.Imports)
+                // Imports and export-forwarder targets: a DLL reached only through a forwarder must be loaded too
+                foreach (var importDllName in requiredDll.PeFile.DependencyDllNames)
                 {
-                    var importDllName = importMod.DllName;
                     var upper = importDllName.ToUpperInvariant();
                     if (IsSystemOrHostPe32Dll(upper))
                         continue;
