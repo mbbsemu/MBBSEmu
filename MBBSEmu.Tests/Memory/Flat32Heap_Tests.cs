@@ -282,5 +282,37 @@ namespace MBBSEmu.Tests.Memory
             var pe = new PEFile(_logger, "MBBSEMU32.DLL", bytes);
             pe.Imports.SelectMany(m => m.Entries).Should().NotContain(e => e.IatRva == 0u);
         }
-    }
+
+        [Fact]
+        public void MapPEImage_Rebased_AppliesHighAndLowRelocations()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var memory = new Flat32MemoryCore(_logger);
+            memory.MapPEImage(new PEFile(_logger, "FIRST.DLL", bytes)); // takes the preferred base
+
+            var pe = new PEFile(_logger, "SECOND.DLL", bytes);
+            pe.BaseRelocations.Clear();
+            pe.BaseRelocations.Add(new PEBaseRelocation { Rva = 0x40, Type = PEFile.IMAGE_REL_BASED_HIGH });
+            pe.BaseRelocations.Add(new PEBaseRelocation { Rva = 0x44, Type = PEFile.IMAGE_REL_BASED_LOW });
+            var loadBase = memory.MapPEImage(pe);
+            var delta = loadBase - pe.ImageBase;
+            delta.Should().NotBe(0u, "the second copy must be rebased");
+
+            memory.GetWord32(loadBase + 0x40).Should().Be((ushort)(BitConverter.ToUInt16(bytes, 0x40) + (delta >> 16)));
+            memory.GetWord32(loadBase + 0x44).Should().Be((ushort)(BitConverter.ToUInt16(bytes, 0x44) + delta));
+        }
+
+        [Fact]
+        public void MapPEImage_Rebased_UnsupportedRelocationType_FailsTheLoad()
+        {
+            var bytes = ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var memory = new Flat32MemoryCore(_logger);
+            memory.MapPEImage(new PEFile(_logger, "FIRST.DLL", bytes));
+
+            var pe = new PEFile(_logger, "SECOND.DLL", bytes);
+            pe.BaseRelocations.Add(new PEBaseRelocation { Rva = 0x40, Type = PEFile.IMAGE_REL_BASED_HIGHADJ });
+            Action map = () => memory.MapPEImage(pe);
+            map.Should().Throw<System.IO.InvalidDataException>().WithMessage("*type 4*");
+        }
+}
 }

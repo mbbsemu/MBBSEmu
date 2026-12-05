@@ -1596,6 +1596,11 @@ namespace MBBSEmu.HostProcess
         {
             if (_modules.TryGetValue(moduleIdentifier, out var module))
             {
+                // A 32-bit module removed for any reason (e.g. "not properly initialized") after its DLLs attached is
+                // still owed DLL_PROCESS_DETACH, so its atexit handlers and static destructors run
+                if (module.Is32Bit && module.Win32Bridge != null && module.AttachedPe32Dlls.Count > 0 && !module.Crashed)
+                    DetachPe32Dlls(module);
+
                 module.Dispose();
                 _modules.Remove(moduleIdentifier);
             }

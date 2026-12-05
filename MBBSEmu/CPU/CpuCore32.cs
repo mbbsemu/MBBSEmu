@@ -1150,7 +1150,11 @@ namespace MBBSEmu.CPU
             var kind = _ins.Op0Kind;
             if (kind == OpKind.Register && _ins.Op0Register.IsSegmentRegister())
             {
-                PushDWord(GetReg16(_ins.Op0Register));
+                // 4 bytes normally; 2 with a 66h operand-size prefix
+                if (_ins.StackPointerIncrement == -2)
+                    Push(GetReg16(_ins.Op0Register));
+                else
+                    PushDWord(GetReg16(_ins.Op0Register));
                 return;
             }
 
@@ -1165,7 +1169,7 @@ namespace MBBSEmu.CPU
             var kind = _ins.Op0Kind;
             if (kind == OpKind.Register && _ins.Op0Register.IsSegmentRegister())
             {
-                SetReg16(_ins.Op0Register, (ushort)PopDWord());
+                SetReg16(_ins.Op0Register, _ins.StackPointerIncrement == 2 ? PopWord() : (ushort)PopDWord());
                 return;
             }
 

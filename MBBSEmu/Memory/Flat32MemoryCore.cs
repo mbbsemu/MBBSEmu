@@ -307,7 +307,16 @@ namespace MBBSEmu.Memory
             {
                 foreach (var reloc in peFile.BaseRelocations)
                 {
-                    if (reloc.Type == PEFile.IMAGE_REL_BASED_HIGHLOW && (ulong)reloc.Rva + 4 > peFile.SizeOfImage)
+                    var width = reloc.Type switch
+                    {
+                        PEFile.IMAGE_REL_BASED_HIGHLOW => 4u,
+                        PEFile.IMAGE_REL_BASED_HIGH or PEFile.IMAGE_REL_BASED_LOW => 2u,
+                        // HIGHADJ needs the following entry's low half, which the parser doesn't keep, and other types
+                        // aren't x86: fail the load rather than run with addresses left at the old base
+                        _ => throw new InvalidDataException(
+                            $"PE32 relocation type {reloc.Type} at RVA 0x{reloc.Rva:X8} in {peFile.FileName} isn't supported, so the image can't be rebased")
+                    };
+                    if ((ulong)reloc.Rva + width > peFile.SizeOfImage)
                         throw new InvalidDataException(
                             $"PE32 relocation RVA 0x{reloc.Rva:X8} in {peFile.FileName} exceeds SizeOfImage 0x{peFile.SizeOfImage:X8}");
                 }
@@ -343,11 +352,18 @@ namespace MBBSEmu.Memory
             {
                 foreach (var reloc in peFile.BaseRelocations)
                 {
-                    if (reloc.Type == PEFile.IMAGE_REL_BASED_HIGHLOW)
+                    var targetAddr = loadBase + reloc.Rva;
+                    switch (reloc.Type)
                     {
-                        var targetAddr = loadBase + reloc.Rva;
-                        var current = GetDWord32(targetAddr);
-                        SetDWord32(targetAddr, current + delta);
+                        case PEFile.IMAGE_REL_BASED_HIGHLOW:
+                            SetDWord32(targetAddr, GetDWord32(targetAddr) + delta);
+                            break;
+                        case PEFile.IMAGE_REL_BASED_HIGH: // high 16 bits of a 32-bit address
+                            SetWord32(targetAddr, (ushort)(GetWord32(targetAddr) + (delta >> 16)));
+                            break;
+                        case PEFile.IMAGE_REL_BASED_LOW: // low 16 bits
+                            SetWord32(targetAddr, (ushort)(GetWord32(targetAddr) + delta));
+                            break;
                     }
                 }
             }

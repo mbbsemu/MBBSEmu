@@ -61,7 +61,10 @@ namespace MBBSEmu.Disassembler
         public const ushort IMAGE_FILE_MACHINE_I386 = 0x014C;
         public const ushort IMAGE_NT_OPTIONAL_HDR32_MAGIC = 0x010B;
         public const byte IMAGE_REL_BASED_ABSOLUTE = 0;
+        public const byte IMAGE_REL_BASED_HIGH = 1;
+        public const byte IMAGE_REL_BASED_LOW = 2;
         public const byte IMAGE_REL_BASED_HIGHLOW = 3;
+        public const byte IMAGE_REL_BASED_HIGHADJ = 4;
 
         public string Path { get; set; }
         public string FileName { get; set; }

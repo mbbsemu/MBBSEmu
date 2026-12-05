@@ -1824,8 +1824,10 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 {
                     Module.Memory.SetArray(destinationPointer, inputBuffer);
                 }
-                catch (Exception ex) when (ex is ArgumentException or IndexOutOfRangeException)
+                catch (Exception ex) when (!Module.Is32Bit && (ex is ArgumentException or IndexOutOfRangeException))
                 {
+                    // 16-bit only: a copy running off the end of a 64KB segment. (Flat 32-bit memory has no segment end;
+                    // an unmapped write there is an access violation, which propagates as a crash.)
                     // Real DOS strcpy() would overflow into adjacent memory.
                     // In emulation, copy as much as possible in-segment to avoid crashing.
                     var copied = 0;
@@ -1907,7 +1909,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
                 if (destinationBufferLength > 0)
                     destinationBufferLength--; //subtract one for the null we're inserting
 
-                Module.Memory.SetByte(destinationPointer.Segment, (ushort)(destinationPointer.Offset + destinationBufferLength), 0);
+                Module.Memory.SetByte(destinationPointer + destinationBufferLength, 0); // + carries for 32-bit flat pointers
                 Registers.SetPointer(destinationPointer);
                 return;
             }
