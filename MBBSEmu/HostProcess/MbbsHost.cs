@@ -1571,6 +1571,9 @@ namespace MBBSEmu.HostProcess
         private ushort Run(string moduleName, FarPtr routine, ushort channelNumber, bool simulateCallFar = false, Queue<ushort> initialStackValues = null)
         {
             var resultRegisters = _modules[moduleName].Execute(routine, channelNumber, simulateCallFar, false, initialStackValues);
+
+            // AX, not EAX, for 32-bit modules too: module routines (sttrou, lonrou, stsrou, ...) return GBOOL, and a 32-bit
+            // module can leave junk in the upper half of EAX (the 32-bit integration tests fail when EAX is used)
             return resultRegisters.AX;
         }
 

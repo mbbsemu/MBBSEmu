@@ -414,5 +414,19 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Call("sscanf", false, CString(longSmall), CString("%lf"), d).Should().Be(1u);
             BitConverter.UInt64BitsToDouble(_memory.GetQWord32(d)).Should().Be(0.0625);
         }
-    }
+
+        [Theory]
+        [InlineData("0x", "%x", 0u)]
+        [InlineData("0xg", "%x", 0u)]
+        [InlineData("0x1F", "%x", 0x1Fu)]
+        [InlineData("0x", "%i", 0u)]
+        [InlineData("0x1F", "%i", 0x1Fu)]
+        public void Sscanf_HexPrefix_OnlyWhenADigitFollows(string input, string format, uint expected)
+        {
+            var v = ScanBuffer(4);
+            _memory.SetDWord32(v, 0xDEADBEEF);
+            Call("sscanf", false, CString(input), CString(format), v).Should().Be(1u);
+            _memory.GetDWord32(v).Should().Be(expected);
+        }
+}
 }

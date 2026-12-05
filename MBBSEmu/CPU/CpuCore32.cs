@@ -82,7 +82,7 @@ namespace MBBSEmu.CPU
         public void Reset32(uint stackTop)
         {
             Registers.Zero();
-            Registers.SetEF(0); // a pooled unit mustn't carry flags (DF in particular: the ABI requires DF=0 on entry) between runs
+            Registers.SetEF32(0); // a pooled unit mustn't carry flags (DF in particular: the ABI requires DF=0 on entry) between runs
             Registers.InterruptFlag = true;
             Array.Clear(_xmm, 0, _xmm.Length);
             _mxcsr = 0x1F80;
@@ -241,8 +241,8 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Popad: Op_Popad(); break;
                 case Mnemonic.Pusha: Op_Pusha(); break;
                 case Mnemonic.Popa: Op_Popa(); break;
-                case Mnemonic.Pushfd: PushDWord(Registers.EF() | 0x0002u); break;
-                case Mnemonic.Popfd: Registers.SetEF(PopDWord()); break;
+                case Mnemonic.Pushfd: PushDWord(Registers.EF32() | 0x0002u); break;
+                case Mnemonic.Popfd: Registers.SetEF32(PopDWord()); break;
                 case Mnemonic.Pushf: Push((ushort)(Registers.F() | 0x0002)); break;
                 case Mnemonic.Popf: Registers.SetF(PopWord()); break;
                 case Mnemonic.Enter: Op_Enter(); break;

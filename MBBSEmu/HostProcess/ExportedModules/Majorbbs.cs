@@ -1880,7 +1880,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private void stzcpy()
         {
             var destinationPointer = GetParameterPointer(0);
-            var limit = GetParameter(4);
+            var limit = GetParameterSize(4);
 
             strncpy();
 
@@ -3379,7 +3379,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         /// </summary>
         private void dclvda()
         {
-            var size = GetParameter(0);
+            var size = GetParameterSize(0);
 
             if (size > VOLATILE_DATA_SIZE)
                 throw new OutOfMemoryException("Volatile Memory declaration > 16k");
@@ -3932,8 +3932,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private void f_write()
         {
             var sourcePointer = GetParameterPointer(0);
-            var size = GetParameter(2);
-            var count = GetParameter(3);
+            var size = GetParameterSize(2);
+            var count = GetParameterSize(3);
             var fileStructPointer = GetParameterPointer(4);
 
             var fileStruct = new FileStruct(Module.Memory.GetArray(fileStructPointer, FileStruct.Size));
@@ -4124,7 +4124,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             var destinationPointer = GetParameterPointer(0);
             var destinationString = GetParameterStringSpan(0, true);
             var sourceString = GetParameterStringSpan(2, true);
-            var bytesToCopy = GetParameter(4);
+            var bytesToCopy = GetParameterSize(4);
 
             bytesToCopy = Math.Min(bytesToCopy, (ushort)sourceString.Length);
 
@@ -5530,7 +5530,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private void upvbtv()
         {
             var btrieveRecordPointerPointer = GetBtrieveRecordPointer(0);
-            var length = GetParameter(2);
+            var length = GetParameterSize(2);
 
             var currentBtrieveFile = BtrieveGetProcessor(Module.Memory.GetPointer("BB"));
 
@@ -5550,7 +5550,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var destinationPointer = GetParameterPointer(0);
             var sourcePointer = GetParameterPointer(2);
-            var limit = GetParameter(4);
+            var limit = GetParameterSize(4);
 
             using var inputBuffer = new MemoryStream(limit);
             var potentialString = Module.Memory.GetArray(sourcePointer, limit);
@@ -5727,7 +5727,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private void xlttxv()
         {
             var stringToProcess = GetParameterStringSpan(0);
-            var size = GetParameter(2);
+            var size = GetParameterSize(2);
 
             var processedString = ProcessTextVariables(stringToProcess);
             var resultPointer = Module.Memory.GetOrAllocateVariablePointer("XLTTXV", 0x800);
@@ -6130,7 +6130,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         /// </summary>
         private void galmalloc()
         {
-            var size = GetParameter(0);
+            var size = GetParameterSize(0);
 
             var allocatedMemory = Module.Memory.Malloc(size);
 
@@ -6229,7 +6229,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         public void alctile()
         {
             var qty = GetParameter(0);
-            var size = GetParameter(1);
+            var size = GetParameterSize(1);
 
             if (qty == 0 || size == 0)
             {
@@ -6251,7 +6251,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         public void alcblok()
         {
             var qty = GetParameter(0);
-            var size = GetParameter(1);
+            var size = GetParameterSize(1);
 
             if (qty == 0 || size == 0)
             {
@@ -6773,7 +6773,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var ptr1 = GetParameterPointer(0);
             var ptr2 = GetParameterPointer(2);
-            var num = GetParameter(4);
+            var num = GetParameterSize(4);
 
             var ptr1Data = Module.Memory.GetArray(ptr1, num);
             var ptr2Data = Module.Memory.GetArray(ptr2, num);
@@ -7364,7 +7364,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var string1 = GetParameterStringSpan(0, stripNull: true);
             var string2 = GetParameterStringSpan(2, stripNull: true);
-            var maxLength = GetParameter(4);
+            var maxLength = GetParameterSize(4);
 
             string1 = string1.Slice(0, Math.Min(string1.Length, maxLength));
             string2 = string2.Slice(0, Math.Min(string2.Length, maxLength));
@@ -7416,7 +7416,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             // Latin1 (not ASCII) so bytes >= 0x80 decode 1:1 instead of collapsing to '?'
             var string1 = Encoding.Latin1.GetString(GetParameterStringSpan(0, stripNull: true));
             var string2 = Encoding.Latin1.GetString(GetParameterStringSpan(2, stripNull: true));
-            var maxLength = GetParameter(4);
+            var maxLength = GetParameterSize(4);
 
             Registers.AX = (ushort)string.Compare(string1, 0, string2, 0, maxLength);
         }
@@ -7496,7 +7496,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var fd = GetParameter(0);
             var destinationPointer = GetParameterPointer(1);
-            var length = GetParameter(3);
+            var length = GetParameterSize(3);
 
             if (!FilePointerDictionary.TryGetValue(fd, out var fileStream))
             {
@@ -7536,7 +7536,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
         {
             var fd = GetParameter(0);
             var sourcePointer = GetParameterPointer(1);
-            var length = GetParameter(3);
+            var length = GetParameterSize(3);
 
             if (!FilePointerDictionary.TryGetValue(fd, out var fileStream))
             {

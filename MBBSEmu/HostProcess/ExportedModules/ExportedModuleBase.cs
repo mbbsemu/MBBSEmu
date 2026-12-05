@@ -200,6 +200,23 @@ namespace MBBSEmu.HostProcess.ExportedModules
         }
 
         /// <summary>
+        ///     Gets a size or count parameter. 16-bit: the same as GetParameter. 32-bit: the argument is a 32-bit int, and
+        ///     these host routines can only honour 16-bit sizes, so a value that doesn't fit 16 bits (signed or unsigned)
+        ///     fails instead of being truncated into a smaller, wrong size.
+        /// </summary>
+        private protected ushort GetParameterSize(int parameterOrdinal)
+        {
+            if (!Module.Is32Bit)
+                return GetParameter(parameterOrdinal);
+
+            var value = Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal));
+            if (value > ushort.MaxValue && (int)value < short.MinValue)
+                throw new ArgumentOutOfRangeException(nameof(parameterOrdinal),
+                    $"Size/count argument {parameterOrdinal} is 0x{value:X8}, which doesn't fit the 16-bit host routine");
+            return (ushort)value;
+        }
+
+        /// <summary>
         ///     Gets the boolean parameter by ordinal passed into the routine
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -272,7 +272,14 @@ namespace MBBSEmu.CPU
             return f;
         }
 
-        public uint EF() => F() | EFlagsHigh;
+        public uint EF() => F();
+
+        /// <summary>
+        ///     EFLAGS for the 32-bit core, including the modifiable AC (bit 18) and ID (bit 21) bits. Only CpuCore32 uses
+        ///     these: it implements CPUID, so letting software toggle ID is correct there, while the 16-bit core (no CPUID)
+        ///     must keep ID fixed so CPUID detection fails as on a pre-CPUID processor.
+        /// </summary>
+        public uint EF32() => F() | EFlagsHigh;
 
         public void SetF(ushort flags)
         {
@@ -286,10 +293,14 @@ namespace MBBSEmu.CPU
             ParityFlag = flags.IsFlagSet((ushort)EnumFlags.PF);
         }
 
-        public void SetEF(uint flags)
+        public void SetEF(uint flags) => SetF((ushort)flags);
+
+        /// <summary>
+        ///     Sets EFLAGS for the 32-bit core, keeping the modifiable AC and ID bits (see <see cref="EF32"/>)
+        /// </summary>
+        public void SetEF32(uint flags)
         {
             SetF((ushort)flags);
-            // Preserve modifiable upper EFLAGS bits: AC (bit 18) and ID (bit 21, used for CPUID detection)
             EFlagsHigh = flags & 0x00240000u;
         }
 

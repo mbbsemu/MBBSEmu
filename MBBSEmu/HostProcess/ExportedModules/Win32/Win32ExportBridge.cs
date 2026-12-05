@@ -78,6 +78,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             { 344,  new WgFunctionSpec(Majorbbs.Segment, 119,  "clsmsg",          "p",      ReturnKind.Void) },
             { 352,  new WgFunctionSpec(Majorbbs.Segment, 121,  "cncall",          "",       ReturnKind.Pointer) },
             { 353,  new WgFunctionSpec(Majorbbs.Segment, 122,  "cncchr",          "",       ReturnKind.UInt16) },
+            // cncint maps to CNCLON (126) on purpose: int is 32 bits in WG32, so the 32-bit cnclon result is what a 32-bit
+            // module expects; the 16-bit CNCINT (125) would truncate to 16 bits
             { 355,  new WgFunctionSpec(Majorbbs.Segment, 126,  "cncint",          "",       ReturnKind.LongFromDxAx) },
             { 357,  new WgFunctionSpec(Majorbbs.Segment, 126,  "cnclon",          "",       ReturnKind.LongFromDxAx) },
             { 360,  new WgFunctionSpec(Majorbbs.Segment, 130,  "cncwrd",          "",       ReturnKind.Pointer) },
@@ -1548,7 +1550,8 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
 
                     if (radix == 0)
                     {
-                        if (pos + 1 < maxEnd && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X'))
+                        if (pos + 2 < maxEnd && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X') &&
+                            HexDigitValue(input[pos + 2]) >= 0)
                         {
                             radix = 16;
                             pos += 2;
@@ -1562,8 +1565,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                             radix = 10;
                         }
                     }
-                    else if (radix == 16 && pos + 1 < maxEnd && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X'))
+                    else if (radix == 16 && pos + 2 < maxEnd && input[pos] == '0' && (input[pos + 1] == 'x' || input[pos + 1] == 'X') &&
+                             HexDigitValue(input[pos + 2]) >= 0)
                     {
+                        // "0x" is only a prefix when a hex digit follows; otherwise the "0" alone is the number
                         pos += 2;
                     }
 
