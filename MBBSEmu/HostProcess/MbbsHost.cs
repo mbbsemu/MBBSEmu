@@ -827,11 +827,12 @@ namespace MBBSEmu.HostProcess
 
         /// <summary>
         ///     Whether a module routine pointer is set. A 32-bit flat address can have a low word of 0 (0x10010000), so any
-        ///     non-null flat pointer counts; 16-bit keeps its original segment and offset check.
+        ///     non-null flat pointer counts. A 16-bit routine can start at offset 0 of its code segment (0003:0000), so any
+        ///     non-zero segment counts; segment 0 is never code.
         /// </summary>
         internal static bool IsRoutineRegistered(MbbsModule module, FarPtr routine) => module.Is32Bit
             ? !routine.IsNull()
-            : routine.Segment != 0 && routine.Offset != 0;
+            : routine.Segment != 0;
 
         /// <summary>
         ///     Modules with a Login Routine, in the order they're called

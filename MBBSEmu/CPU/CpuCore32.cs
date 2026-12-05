@@ -371,10 +371,46 @@ namespace MBBSEmu.CPU
                 case Mnemonic.Cmpsb: Op_StringCmps(1); break;
                 case Mnemonic.Cmpsw: Op_StringCmps(2); break;
                 case Mnemonic.Cmpsd:
+                    // SSE2 CMPSD xmm, xmm/m64, imm8 shares the mnemonic with the string compare
                     if (_ins.OpCount >= 2 && _ins.Op0Kind == OpKind.Register)
-                        throw new NotImplementedException($"Unimplemented SSE instruction: {_ins}");
-                    Op_StringCmps(4);
+                        Op_Sse_CompareScalar(isDouble: true);
+                    else
+                        Op_StringCmps(4);
                     break;
+                case Mnemonic.Cmpss: Op_Sse_CompareScalar(isDouble: false); break;
+
+                // --- SSE2 integer ---
+                case Mnemonic.Pshufd: Op_Sse_Pshuf(0); break;
+                case Mnemonic.Pshuflw: Op_Sse_Pshuf(1); break;
+                case Mnemonic.Pshufhw: Op_Sse_Pshuf(2); break;
+                case Mnemonic.Punpcklbw: Op_Sse_Unpack(1, high: false); break;
+                case Mnemonic.Punpcklwd: Op_Sse_Unpack(2, high: false); break;
+                case Mnemonic.Punpckldq: Op_Sse_Unpack(4, high: false); break;
+                case Mnemonic.Punpcklqdq: Op_Sse_Unpack(8, high: false); break;
+                case Mnemonic.Punpckhbw: Op_Sse_Unpack(1, high: true); break;
+                case Mnemonic.Punpckhwd: Op_Sse_Unpack(2, high: true); break;
+                case Mnemonic.Punpckhdq: Op_Sse_Unpack(4, high: true); break;
+                case Mnemonic.Punpckhqdq: Op_Sse_Unpack(8, high: true); break;
+                case Mnemonic.Paddb: Op_Sse_LaneArith(1, (a, b) => a + b); break;
+                case Mnemonic.Paddw: Op_Sse_LaneArith(2, (a, b) => a + b); break;
+                case Mnemonic.Paddd: Op_Sse_LaneArith(4, (a, b) => a + b); break;
+                case Mnemonic.Paddq: Op_Sse_LaneArith(8, (a, b) => a + b); break;
+                case Mnemonic.Psubb: Op_Sse_LaneArith(1, (a, b) => a - b); break;
+                case Mnemonic.Psubw: Op_Sse_LaneArith(2, (a, b) => a - b); break;
+                case Mnemonic.Psubd: Op_Sse_LaneArith(4, (a, b) => a - b); break;
+                case Mnemonic.Psubq: Op_Sse_LaneArith(8, (a, b) => a - b); break;
+                case Mnemonic.Pminub: Op_Sse_LaneArith(1, (a, b) => Math.Min(a, b)); break;
+                case Mnemonic.Pmaxub: Op_Sse_LaneArith(1, (a, b) => Math.Max(a, b)); break;
+                case Mnemonic.Psllw: Op_Sse_BitShift(2, 0); break;
+                case Mnemonic.Pslld: Op_Sse_BitShift(4, 0); break;
+                case Mnemonic.Psllq: Op_Sse_BitShift(8, 0); break;
+                case Mnemonic.Psrlw: Op_Sse_BitShift(2, 1); break;
+                case Mnemonic.Psrld: Op_Sse_BitShift(4, 1); break;
+                case Mnemonic.Psrlq: Op_Sse_BitShift(8, 1); break;
+                case Mnemonic.Psraw: Op_Sse_BitShift(2, 2); break;
+                case Mnemonic.Psrad: Op_Sse_BitShift(4, 2); break;
+                case Mnemonic.Pslldq: Op_Sse_ByteShift(left: true); break;
+                case Mnemonic.Psrldq: Op_Sse_ByteShift(left: false); break;
 
                 // --- System / Misc ---
                 case Mnemonic.Nop:
@@ -2199,7 +2235,7 @@ namespace MBBSEmu.CPU
                     Registers.EAX = 0x00000F27u; // Pentium 4 family/model
                     Registers.EBX = 0;
                     Registers.ECX = 0;           // No SSE4.2 / OSXSAVE / AVX
-                    Registers.EDX = 0x07008101u; // FPU + CX8 + CMOV + FXSR + SSE + SSE2 (no MMX)
+                    Registers.EDX = 0x06008101u; // FPU + CX8 + CMOV + SSE + SSE2 (no MMX; no FXSR: FXSAVE/FXRSTOR aren't implemented)
                     break;
                 default:
                     Registers.EAX = 0;
@@ -2283,6 +2319,187 @@ namespace MBBSEmu.CPU
         {
             var (lo, hi) = ReadXmm128(1);
             WriteXmm128(0, lo, hi);
+        }
+
+        // *** SSE2 integer lane helpers (XMM as 16 little-endian bytes) ***
+
+        private static void XmmToBytes((ulong lo, ulong hi) v, Span<byte> bytes)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes, v.lo);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes[8..], v.hi);
+        }
+
+        private static (ulong lo, ulong hi) XmmFromBytes(ReadOnlySpan<byte> bytes) =>
+            (System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes),
+             System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes[8..]));
+
+        private static ulong GetLane(ReadOnlySpan<byte> bytes, int size, int index) => size switch
+        {
+            1 => bytes[index],
+            2 => System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(bytes[(index * 2)..]),
+            4 => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[(index * 4)..]),
+            _ => System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes[(index * 8)..])
+        };
+
+        private static void SetLane(Span<byte> bytes, int size, int index, ulong value)
+        {
+            switch (size)
+            {
+                case 1: bytes[index] = (byte)value; break;
+                case 2: System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes[(index * 2)..], (ushort)value); break;
+                case 4: System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes[(index * 4)..], (uint)value); break;
+                default: System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes[(index * 8)..], value); break;
+            }
+        }
+
+        /// <summary>
+        ///     PSHUFD (0), PSHUFLW (1), PSHUFHW (2): dst = shuffle of src by the imm8 selector
+        /// </summary>
+        private void Op_Sse_Pshuf(int kind)
+        {
+            Span<byte> src = stackalloc byte[16];
+            Span<byte> dst = stackalloc byte[16];
+            XmmToBytes(ReadXmm128(1), src);
+            src.CopyTo(dst);
+            var imm = _ins.Immediate8;
+            for (var i = 0; i < 4; i++)
+            {
+                var sel = (imm >> (i * 2)) & 3;
+                switch (kind)
+                {
+                    case 0: SetLane(dst, 4, i, GetLane(src, 4, sel)); break;
+                    case 1: SetLane(dst, 2, i, GetLane(src, 2, sel)); break;
+                    default: SetLane(dst, 2, 4 + i, GetLane(src, 2, 4 + sel)); break;
+                }
+            }
+            var (lo, hi) = XmmFromBytes(dst);
+            WriteXmm128(0, lo, hi);
+        }
+
+        /// <summary>
+        ///     PUNPCKL*/PUNPCKH*: interleave the low (or high) halves of dst and src, element size in bytes
+        /// </summary>
+        private void Op_Sse_Unpack(int size, bool high)
+        {
+            Span<byte> a = stackalloc byte[16];
+            Span<byte> b = stackalloc byte[16];
+            Span<byte> r = stackalloc byte[16];
+            XmmToBytes(ReadXmm128(0), a);
+            XmmToBytes(ReadXmm128(1), b);
+            var half = 8 / size;
+            var start = high ? half : 0;
+            for (var i = 0; i < half; i++)
+            {
+                SetLane(r, size, i * 2, GetLane(a, size, start + i));
+                SetLane(r, size, i * 2 + 1, GetLane(b, size, start + i));
+            }
+            var (lo, hi) = XmmFromBytes(r);
+            WriteXmm128(0, lo, hi);
+        }
+
+        /// <summary>
+        ///     Lane-wise dst = op(dst, src) with wraparound to the element size (PADD*, PSUB*, PMINUB, PMAXUB)
+        /// </summary>
+        private void Op_Sse_LaneArith(int size, Func<ulong, ulong, ulong> op)
+        {
+            Span<byte> a = stackalloc byte[16];
+            Span<byte> b = stackalloc byte[16];
+            XmmToBytes(ReadXmm128(0), a);
+            XmmToBytes(ReadXmm128(1), b);
+            for (var i = 0; i < 16 / size; i++)
+                SetLane(a, size, i, op(GetLane(a, size, i), GetLane(b, size, i)));
+            var (lo, hi) = XmmFromBytes(a);
+            WriteXmm128(0, lo, hi);
+        }
+
+        /// <summary>
+        ///     PSLL* (0), PSRL* (1), PSRA* (2) by an imm8 or by the low 64 bits of xmm/m128; a count of at least the
+        ///     element width clears the lane (or fills it with the sign bit for PSRA)
+        /// </summary>
+        private void Op_Sse_BitShift(int size, int kind)
+        {
+            ulong count = _ins.Op1Kind == OpKind.Immediate8 ? _ins.Immediate8 : ReadXmm128(1).lo;
+            Span<byte> a = stackalloc byte[16];
+            XmmToBytes(ReadXmm128(0), a);
+            var bits = size * 8;
+            var mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+            for (var i = 0; i < 16 / size; i++)
+            {
+                var v = GetLane(a, size, i);
+                ulong r;
+                if (kind == 2)
+                {
+                    var signed = (long)(v << (64 - bits)) >> (64 - bits); // sign-extend the lane
+                    r = (ulong)(signed >> (int)Math.Min(count, (ulong)bits - 1)) & mask;
+                }
+                else if (count >= (ulong)bits)
+                {
+                    r = 0;
+                }
+                else
+                {
+                    r = (kind == 0 ? v << (int)count : v >> (int)count) & mask;
+                }
+                SetLane(a, size, i, r);
+            }
+            var (lo, hi) = XmmFromBytes(a);
+            WriteXmm128(0, lo, hi);
+        }
+
+        /// <summary>
+        ///     PSLLDQ / PSRLDQ: shift the whole register by imm8 bytes (16 or more clears it)
+        /// </summary>
+        private void Op_Sse_ByteShift(bool left)
+        {
+            Span<byte> a = stackalloc byte[16];
+            Span<byte> r = stackalloc byte[16];
+            XmmToBytes(ReadXmm128(0), a);
+            var n = Math.Min((int)_ins.Immediate8, 16);
+            for (var i = 0; i < 16; i++)
+            {
+                var from = left ? i - n : i + n;
+                r[i] = from >= 0 && from < 16 ? a[from] : (byte)0;
+            }
+            var (lo, hi) = XmmFromBytes(r);
+            WriteXmm128(0, lo, hi);
+        }
+
+        /// <summary>
+        ///     CMPSS / CMPSD xmm, xmm/m, imm8: the low lane becomes all ones when the predicate holds (0 EQ, 1 LT, 2 LE,
+        ///     3 UNORD, 4 NEQ, 5 NLT, 6 NLE, 7 ORD), all zeros otherwise; the rest of dst is unchanged
+        /// </summary>
+        private void Op_Sse_CompareScalar(bool isDouble)
+        {
+            double a, b;
+            if (isDouble)
+            {
+                a = ReadXmmDouble(0);
+                b = ReadXmmDouble(1);
+            }
+            else
+            {
+                a = ReadXmmFloat(0);
+                b = ReadXmmFloat(1);
+            }
+
+            var unordered = double.IsNaN(a) || double.IsNaN(b);
+            var result = (_ins.Immediate8 & 7) switch
+            {
+                0 => !unordered && a == b,
+                1 => !unordered && a < b,
+                2 => !unordered && a <= b,
+                3 => unordered,
+                4 => unordered || a != b,
+                5 => unordered || !(a < b),
+                6 => unordered || !(a <= b),
+                _ => !unordered
+            };
+
+            var dst = XmmIndex(_ins.Op0Register) * 2;
+            if (isDouble)
+                _xmm[dst] = result ? ulong.MaxValue : 0;
+            else
+                _xmm[dst] = (_xmm[dst] & 0xFFFFFFFF00000000UL) | (result ? 0xFFFFFFFFUL : 0);
         }
 
         private void Op_Sse_Pcmpeqb()

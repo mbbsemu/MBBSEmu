@@ -655,5 +655,16 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             var expected = _memory.AllocateVariable(variable, 4).ToUInt32();
             _bridge.ResolveImport("WGSERVER.EXE", new PEImportEntry { Name = importName }, null).Should().Be(expected);
         }
+
+        [Fact]
+        public void GetModuleHandleA_Null_IsTheHostExe_WithAValidHeader()
+        {
+            var handle = Call("GetModuleHandleA", true, 0);
+            handle.Should().Be(Win32ExportBridge.HostExeImageBase);
+            _memory.GetWord32(handle).Should().Be(0x5A4D);                        // MZ
+            var peOffset = _memory.GetDWord32(handle + 0x3C);
+            _memory.GetDWord32(handle + peOffset).Should().Be(0x00004550u);        // PE\0\0
+            _memory.GetWord32(handle + peOffset + 0x18).Should().Be(0x010B);      // PE32 optional header
+        }
 }
 }

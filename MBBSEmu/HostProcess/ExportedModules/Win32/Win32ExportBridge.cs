@@ -194,6 +194,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             _tickBaseMilliseconds = _clock is SystemClock ? Math.Max(0, Environment.TickCount64 - _clock.CurrentTick * 1000.0) : 0;
             _module = module;
             _memory = memory;
+            MapHostExeImage();
             _majorbbs = majorbbs;
             _galgsbl = galgsbl;
             _logger = logger;
@@ -603,7 +604,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "GetModuleHandleA" => regs =>
                 {
                     var lpName = _memory.GetDWord32(regs.ESP + 4u);
-                    regs.EAX = lpName == 0 ? _mainImageBase : FindLoadedModuleBase(ReadCString(lpName));
+                    regs.EAX = lpName == 0 ? HostExeImageBase : FindLoadedModuleBase(ReadCString(lpName));
                     if (regs.EAX == 0)
                         _lastError = 126; // ERROR_MOD_NOT_FOUND
                     return 4;
@@ -1260,6 +1261,43 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             }
 
             return _majorbbs.GetUser32Pointer((ushort)channel).ToUInt32();
+        }
+
+        /// <summary>
+        ///     Handle GetModuleHandle(NULL) returns: the host process executable (WGSERVER.EXE), not a module DLL. A minimal
+        ///     PE header is mapped there so code that reads the EXE's headers finds a valid image.
+        /// </summary>
+        internal const uint HostExeImageBase = 0x00400000;
+
+        /// <summary>
+        ///     Maps a minimal WGSERVER.EXE PE header (MZ, PE signature, i386 COFF header, PE32 optional header, no sections)
+        ///     at <see cref="HostExeImageBase"/>. Done when the bridge is created, before any DLL is mapped, so a DLL that
+        ///     prefers this base is relocated rather than overwritten.
+        /// </summary>
+        private void MapHostExeImage()
+        {
+            if (_memory.HasPage((ushort)(HostExeImageBase >> 16)))
+                return;
+
+            _memory.EnsureRange(HostExeImageBase, 0x1000);
+            var header = new byte[0x200];
+            header[0] = (byte)'M';
+            header[1] = (byte)'Z';
+            BitConverter.GetBytes(0x40).CopyTo(header, 0x3C);              // e_lfanew
+            Encoding.ASCII.GetBytes("PE\0\0").CopyTo(header, 0x40);
+            BitConverter.GetBytes((ushort)0x014C).CopyTo(header, 0x44);    // Machine: i386
+            BitConverter.GetBytes((ushort)0xE0).CopyTo(header, 0x54);      // SizeOfOptionalHeader
+            BitConverter.GetBytes((ushort)0x0102).CopyTo(header, 0x56);    // EXECUTABLE_IMAGE | 32BIT_MACHINE
+            const int opt = 0x58;
+            BitConverter.GetBytes((ushort)0x010B).CopyTo(header, opt);     // PE32
+            BitConverter.GetBytes(HostExeImageBase).CopyTo(header, opt + 28);
+            BitConverter.GetBytes(0x1000).CopyTo(header, opt + 32);        // SectionAlignment
+            BitConverter.GetBytes(0x200).CopyTo(header, opt + 36);         // FileAlignment
+            BitConverter.GetBytes(0x1000).CopyTo(header, opt + 56);        // SizeOfImage
+            BitConverter.GetBytes(0x200).CopyTo(header, opt + 60);         // SizeOfHeaders
+            BitConverter.GetBytes((ushort)3).CopyTo(header, opt + 68);     // Subsystem: console
+            BitConverter.GetBytes(16).CopyTo(header, opt + 92);            // NumberOfRvaAndSizes
+            _memory.SetBytes32(HostExeImageBase, header);
         }
 
         private uint AllocateHeap32(uint bytes)
