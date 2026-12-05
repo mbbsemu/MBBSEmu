@@ -2235,7 +2235,7 @@ namespace MBBSEmu.CPU
                     Registers.EAX = 0x00000F27u; // Pentium 4 family/model
                     Registers.EBX = 0;
                     Registers.ECX = 0;           // No SSE4.2 / OSXSAVE / AVX
-                    Registers.EDX = 0x06008101u; // FPU + CX8 + CMOV + SSE + SSE2 (no MMX; no FXSR: FXSAVE/FXRSTOR aren't implemented)
+                    Registers.EDX = 0x06008111u; // FPU + TSC + CX8 + CMOV + SSE + SSE2 (no MMX; no FXSR: FXSAVE/FXRSTOR aren't implemented)
                     break;
                 default:
                     Registers.EAX = 0;

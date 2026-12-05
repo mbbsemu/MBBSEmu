@@ -666,5 +666,25 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             _memory.GetDWord32(handle + peOffset).Should().Be(0x00004550u);        // PE\0\0
             _memory.GetWord32(handle + peOffset + 0x18).Should().Be(0x010B);      // PE32 optional header
         }
+
+        [Fact]
+        public void GetModuleHandleA_HostExeByName_IsTheSameAsNull()
+        {
+            Call("GetModuleHandleA", true, CString("wgserver.exe")).Should().Be(Win32ExportBridge.HostExeImageBase);
+            Call("GetModuleHandleA", true, CString("C:\\WGSERV\\WGSERVER")).Should().Be(Win32ExportBridge.HostExeImageBase);
+        }
+
+        [Fact]
+        public void StdioCommonVsprintf_NoModeBits_TruncatesWithATerminator()
+        {
+            var buf = Call("malloc", false, 16);
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("__stdio_common_vsprintf", false, 0, 0, buf, 4, CString("abcdef"), 0, 0).Should().Be(0xFFFFFFFFu);
+            ReadString(buf, 4).Should().Be("abc\0");
+
+            _memory.FillBytes32(buf, 16, 0xAA);
+            Call("__stdio_common_vsprintf", false, 0, 0, buf, 4, CString("abcd"), 0, 0).Should().Be(0xFFFFFFFFu, "an exact fit leaves no room for the terminator");
+            ReadString(buf, 4).Should().Be("abc\0");
+        }
 }
 }

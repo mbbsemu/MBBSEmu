@@ -3856,6 +3856,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
             {
                 if (!enumerator.MoveNext())
                 {
+                    // Release the directory handle now rather than whenever the GC finalizes the enumerator
+                    enumerator.Dispose();
                     if (Module.Is32Bit)
                         _activeSearches32.Remove(fndblk.SearchHandle);
                     else

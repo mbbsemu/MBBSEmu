@@ -134,6 +134,7 @@ namespace MBBSEmu.Tests.CPU
             (edx & (1u << 26)).Should().NotBe(0u, "SSE2");
             (edx & (1u << 24)).Should().Be(0u, "FXSAVE/FXRSTOR aren't implemented");
             (edx & (1u << 23)).Should().Be(0u, "no MMX");
+            (edx & (1u << 4)).Should().NotBe(0u, "TSC: RDTSC works and IsProcessorFeaturePresent(8) reports it");
         }
 
         [Fact]

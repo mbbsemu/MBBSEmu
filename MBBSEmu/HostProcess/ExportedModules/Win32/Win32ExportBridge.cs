@@ -152,6 +152,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         ///     variables as the ordinals in <see cref="WgServerVariables"/>. bgnedt is data too: a hookable function
         ///     pointer variable (ordinal 290 -> BGNEDT_PTR, which holds the bridge's bgnedt thunk), not a function export.
         /// </summary>
+        // Host imports (WGSERVER.EXE / GALGSBL.DLL) match names ignoring case on purpose, unlike peer-DLL exports: these
+        // tables are hand-written from the SDK, so an exact-case match could fail an import the real host resolves, and a
+        // real import library can't produce a wrongly cased import anyway
         private static readonly Dictionary<string, string> WgServerVariablesByName = new(StringComparer.OrdinalIgnoreCase)
         {
             { "bgnedt", "BGNEDT_PTR" },
@@ -1024,7 +1027,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     var count = _memory.GetDWord32(regs.ESP + 16u);
                     var fmt = _memory.GetDWord32(regs.ESP + 20u);
                     var vaList = _memory.GetDWord32(regs.ESP + 28u);
-                    var mode = (options & CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0 ? SprintfMode.Standard : SprintfMode.Legacy;
+                    var mode = (options & CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR) != 0 ? SprintfMode.Standard
+                        : (options & CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION) != 0 ? SprintfMode.Legacy
+                        : SprintfMode.TerminatedTruncation;
                     regs.EAX = unchecked((uint)DoVsprintf(buf, count, fmt, vaList, mode));
                     return 0;
                 },
@@ -1190,10 +1195,17 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         /// </summary>
         private uint FindLoadedModuleBase(string name)
         {
-            if (_module == null || string.IsNullOrEmpty(name))
+            if (string.IsNullOrEmpty(name))
                 return 0;
 
             var wanted = System.IO.Path.GetFileNameWithoutExtension(name.Replace('\\', '/').Split('/')[^1]);
+
+            // The host executable, the same image GetModuleHandle(NULL) returns
+            if (string.Equals(wanted, "WGSERVER", StringComparison.OrdinalIgnoreCase))
+                return HostExeImageBase;
+
+            if (_module == null)
+                return 0;
             foreach (var dll in _module.ModuleDlls)
             {
                 if (dll?.PeFile == null)
@@ -1405,6 +1417,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         private const ulong CRT_PRINTF_STANDARD_SNPRINTF_BEHAVIOR = 1UL << 1;
 
         /// <summary>
+        ///     _CRT_INTERNAL_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION: the classic _vsnprintf results (see SprintfMode.Legacy)
+        /// </summary>
+        private const ulong CRT_PRINTF_LEGACY_VSPRINTF_NULL_TERMINATION = 1UL << 0;
+
+        /// <summary>
         ///     _CRT_INTERNAL_SCANF_SECURECRT in the UCRT __stdio_common_vsscanf options argument (sscanf_s / vsscanf_s)
         /// </summary>
         private const ulong CRT_SCANF_SECURECRT = 1UL << 0;
@@ -1419,7 +1436,12 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             /// <summary>_snprintf/_vsnprintf: exactly count chars fit without a NUL and return count; longer stores count chars, no NUL, returns -1</summary>
             Legacy,
             /// <summary>_s variants: output that doesn't fit is an error: buf[0] = NUL, return -1</summary>
-            Secure
+            Secure,
+            /// <summary>
+            ///     UCRT options with neither the standard nor the legacy bit: output that doesn't fit (exact fit included) is
+            ///     truncated to count-1 chars and NUL-terminated, returning -1, so the buffer is never left unterminated
+            /// </summary>
+            TerminatedTruncation
         }
 
         /// <summary>
@@ -1451,7 +1473,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 return mode switch
                 {
                     SprintfMode.Standard => formatted.Length,      // C99: nothing written, full length returned
-                    SprintfMode.Legacy => formatted.Length == 0 ? 0 : -1,
+                    SprintfMode.Legacy or SprintfMode.TerminatedTruncation => formatted.Length == 0 ? 0 : -1,
                     _ => -1                                        // _s: no room is an error
                 };
             }
@@ -1473,6 +1495,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 case SprintfMode.Legacy:
                     _memory.SetBytes32(buf, formatted.AsSpan(0, (int)count));
                     return length == count ? formatted.Length : -1;
+                case SprintfMode.TerminatedTruncation:
+                    _memory.SetBytes32(buf, formatted.AsSpan(0, (int)(count - 1)));
+                    _memory.SetByte32(buf + count - 1, 0);
+                    return -1;
                 default:
                     _memory.SetByte32(buf, 0);
                     return -1;
