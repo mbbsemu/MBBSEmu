@@ -1255,34 +1255,36 @@ namespace MBBSEmu.HostProcess
         ///     reverse initialization order (the CRT runs the DLL's atexit handlers and static destructors there), then the
         ///     process-wide _crt_atexit handlers
         /// </summary>
-        private void DetachPe32Modules(bool keepEnabledState = false)
+        private void DetachPe32Modules()
         {
             // Every module whose DLLs attached is owed a detach, including one a sysop disabled; only a crashed module
             // (whose state can't be trusted) is skipped
-            foreach (var module in _modules.Values.Where(m => m.Is32Bit && m.Win32Bridge != null && m.Pe32Attached && !m.Crashed).ToList())
+            foreach (var module in _modules.Values.Where(m => m.Is32Bit && m.Win32Bridge != null && m.AttachedPe32Dlls.Count > 0 && !m.Crashed).ToList())
+                DetachPe32Dlls(module);
+        }
+
+        /// <summary>
+        ///     Sends DllMain(DLL_PROCESS_DETACH) to the module's attached DLLs in reverse attach order, then runs the
+        ///     process-wide atexit handlers. A crash here (a faulting static destructor) still writes a crash report, but
+        ///     doesn't leave the module disabled in its configuration for the next start or the nightly reload.
+        /// </summary>
+        private static void DetachPe32Dlls(MbbsModule module)
+        {
+            var enabledBefore = module.ModuleConfig.ModuleEnabled;
+
+            for (var i = module.AttachedPe32Dlls.Count - 1; i >= 0 && !module.Crashed; i--)
             {
-                // A crash during detach disables the module; for the nightly reload that mustn't outlive the restart
-                var enabledBefore = module.ModuleConfig.ModuleEnabled;
-                var order = DllInitializationOrder(module.ModuleDlls
-                    .Select(d => (d.FileName, d.PeFile?.DependencyDllNames ?? Enumerable.Empty<string>()))
-                    .ToList());
-
-                foreach (var dll in Enumerable.Reverse(order).Select(i => module.ModuleDlls[i]))
-                {
-                    if (dll.PeFile.AddressOfEntryPoint == 0 || module.Crashed)
-                        continue;
-
-                    var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
-                    var args = new Queue<uint>(new[] { 0u, 0u, dll.PeFile.LoadedImageBase }); // DLL_PROCESS_DETACH = 0
-                    module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
-                }
-
-                if (!module.Crashed)
-                    module.Win32Bridge.RunProcessExitHandlers();
-
-                if (keepEnabledState)
-                    module.ModuleConfig.ModuleEnabled = enabledBefore;
+                var dll = module.AttachedPe32Dlls[i];
+                var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
+                var args = new Queue<uint>(new[] { 0u, 0u, dll.PeFile.LoadedImageBase }); // DLL_PROCESS_DETACH = 0
+                module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
             }
+            module.AttachedPe32Dlls.Clear();
+
+            if (!module.Crashed)
+                module.Win32Bridge.RunProcessExitHandlers();
+
+            module.ModuleConfig.ModuleEnabled = enabledBefore;
         }
 
         public void AddModule(MbbsModule module)
@@ -1359,14 +1361,19 @@ namespace MBBSEmu.HostProcess
                         //means the CRT isn't initialized: running _INIT_ on top of that would only crash again against half-initialized state
                         if (module.LastExecutionCrashed || dllMainResult.EAX == 0)
                         {
+                            // DLLs that already attached (and may have registered atexit handlers or opened files in their
+                            // initializers) still get their DLL_PROCESS_DETACH, unless the module crashed
+                            if (!module.Crashed)
+                                DetachPe32Dlls(module);
+
                             module.ModuleConfig.ModuleEnabled = false;
                             throw new ModuleInitializationException(
                                 $"({module.ModuleIdentifier}:{dll.FileName}) DllMain failed (EAX={dllMainResult.EAX}); _INIT_ not run");
                         }
+
+                        module.AttachedPe32Dlls.Add(dll);
                     }
                 }
-
-                module.Pe32Attached = true;
             }
             else
             {
@@ -1980,7 +1987,7 @@ namespace MBBSEmu.HostProcess
 
             CallModuleRoutine("mcurou", module => Logger.Info($"Calling nightly cleanup routine on module {module.ModuleIdentifier}"));
             CallModuleRoutine("finrou", module => Logger.Info($"Calling finish-up (sys-shutdown) routine on module {module.ModuleIdentifier}"));
-            DetachPe32Modules(keepEnabledState: true);
+            DetachPe32Modules();
 
             //Save current module config
             var moduleConfigurations = (from m in _modules select m.Value.ModuleConfig).ToList();

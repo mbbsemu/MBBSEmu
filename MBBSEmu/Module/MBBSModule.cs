@@ -63,9 +63,10 @@ namespace MBBSEmu.Module
         public bool Crashed { get; private set; }
 
         /// <summary>
-        ///     Set once every 32-bit DLL's DllMain(DLL_PROCESS_ATTACH) succeeded, so they're owed a DLL_PROCESS_DETACH
+        ///     32-bit DLLs whose DllMain(DLL_PROCESS_ATTACH) succeeded, in attach order: each is owed a
+        ///     DLL_PROCESS_DETACH (in reverse order), even if a later DLL's attach fails
         /// </summary>
-        public bool Pe32Attached { get; set; }
+        public List<MbbsDll> AttachedPe32Dlls { get; } = new();
 
         private int _executionDepth;
 

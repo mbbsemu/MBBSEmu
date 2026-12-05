@@ -582,5 +582,53 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             Action call = () => _bridge.InvokeThunk(thunk, _cpu);
             call.Should().Throw<NotImplementedException>().WithMessage("*NTDLL.dll!RtlAllocateHeap*forwarded from B.DLL!helper*");
         }
+
+        [Fact]
+        public void OnexitHandler_RegisteredWhileTheTableRuns_StillRuns()
+        {
+            const uint table = 0x20003000;
+            var ran = new System.Collections.Generic.List<uint>();
+            _bridge.ExecuteRoutine = handler =>
+            {
+                ran.Add(handler);
+                if (handler == 0x1000AAAA) // a destructor that calls atexit
+                    Call("_register_onexit_function", false, table, 0x1000CCCC);
+                if (handler == 0x1000DDDD)
+                    Call("_crt_atexit", false, 0x1000EEEE);
+            };
+
+            Call("_register_onexit_function", false, table, 0x1000AAAA);
+            Call("_register_onexit_function", false, table, 0x1000BBBB);
+            Call("_execute_onexit_table", false, table);
+            ran.Should().Equal(0x1000BBBBu, 0x1000AAAAu, 0x1000CCCCu);
+
+            ran.Clear();
+            Call("_crt_atexit", false, 0x1000DDDD);
+            _bridge.RunProcessExitHandlers();
+            ran.Should().Equal(0x1000DDDDu, 0x1000EEEEu);
+        }
+
+        [Fact]
+        public void MalformedOrdinalForwarder_IsUnresolved()
+        {
+            var bytes = MBBSEmu.Resources.ResourceManager.GetTestResourceManager().GetResource("MBBSEmu.Tests.Assets.MBBSEMU32.DLL").ToArray();
+            var b = new PEFile(new MessageLogger(), "B.DLL", bytes) { FileName = "B.DLL", LoadedImageBase = 0x10100000 };
+            var c = new PEFile(new MessageLogger(), "C.DLL", bytes) { FileName = "C.DLL", LoadedImageBase = 0x10200000 };
+            b.Exports.Clear();
+            c.Exports.Clear();
+            b.Exports.Add(new PEExport { Name = "helper", Forwarder = "C.#70000" });
+            c.Exports.Add(new PEExport { Name = "#70000", Rva = 0x1234 }); // must not be matched by name
+            var dlls = new[]
+            {
+                new MBBSEmu.Module.MbbsDll(null, new MessageLogger()) { PeFile = b },
+                new MBBSEmu.Module.MbbsDll(null, new MessageLogger()) { PeFile = c }
+            };
+
+            var thunk = _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "helper" }, dlls);
+            thunk.Should().BeGreaterThanOrEqualTo(Flat32MemoryCore.THUNK_BASE);
+            _cpu.Reset32(Flat32MemoryCore.STACK_TOP);
+            Action call = () => _bridge.InvokeThunk(thunk, _cpu);
+            call.Should().Throw<NotImplementedException>().WithMessage("*B.DLL!helper*");
+        }
 }
 }

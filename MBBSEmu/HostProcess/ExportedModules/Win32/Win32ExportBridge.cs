@@ -158,7 +158,7 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         /// </summary>
         private const ulong PerformanceFrequency = 10_000_000;
 
-        private readonly ulong _tickBaseMilliseconds;
+        private readonly double _tickBaseMilliseconds;
 
         private double ElapsedMilliseconds => _tickBaseMilliseconds + _clock.CurrentTick * 1000.0;
 
@@ -168,7 +168,9 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
             _clock = clock ?? new SystemClock();
             // GetTickCount counts from system boot: with the real clock, start from the host's uptime (an injected test
             // clock stays deterministic from 0), so a module seeding rand() from it doesn't get near-identical seeds
-            _tickBaseMilliseconds = _clock is SystemClock ? (ulong)Environment.TickCount64 : 0;
+            // Base = system uptime at the clock's start, so a bridge rebuilt by the nightly reload (same clock) keeps counting
+            // from boot instead of adding the host's uptime on top again
+            _tickBaseMilliseconds = _clock is SystemClock ? Math.Max(0, Environment.TickCount64 - _clock.CurrentTick * 1000.0) : 0;
             _module = module;
             _memory = memory;
             _majorbbs = majorbbs;
@@ -305,9 +307,20 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                             {
                                 var targetDll = exp.Forwarder[..dot] + ".dll";
                                 var symbol = exp.Forwarder[(dot + 1)..];
-                                var target = symbol.StartsWith('#') && ushort.TryParse(symbol[1..], out var ordinal)
-                                    ? new PEImportEntry { IsByOrdinal = true, Ordinal = ordinal }
-                                    : new PEImportEntry { Name = symbol };
+                                PEImportEntry target;
+                                if (symbol.StartsWith('#'))
+                                {
+                                    if (!ushort.TryParse(symbol[1..], out var ordinal))
+                                    {
+                                        _logger.Warn($"({_module?.ModuleIdentifier}) Malformed export forwarder '{exp.Forwarder}' in {dllName}");
+                                        break; // unresolved
+                                    }
+                                    target = new PEImportEntry { IsByOrdinal = true, Ordinal = ordinal };
+                                }
+                                else
+                                {
+                                    target = new PEImportEntry { Name = symbol };
+                                }
                                 var requested = imp.IsByOrdinal ? $"{dllName}!#{imp.Ordinal}" : $"{dllName}!{imp.Name}";
                                 return ResolveImport(targetDll, target, moduleDlls, forwardDepth + 1, forwardedFrom ?? requested);
                             }
@@ -1115,8 +1128,11 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                 "_execute_onexit_table" => regs =>
                 {
                     var table = _memory.GetDWord32(regs.ESP + 4u);
-                    if (_onexitTables.Remove(table, out var handlers))
-                        RunExitHandlers(handlers);
+                    if (_onexitTables.TryGetValue(table, out var handlers))
+                    {
+                        RunExitHandlers(handlers); // runs until empty, including handlers registered meanwhile
+                        _onexitTables.Remove(table);
+                    }
                     regs.EAX = 0;
                     return 0;
                 },
@@ -1181,12 +1197,13 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         /// </summary>
         private void RunExitHandlers(List<uint> handlers)
         {
-            // Copy first: a handler may register more handlers (or run the table) while it runs
-            var toRun = handlers.ToArray();
-            handlers.Clear();
-            for (var i = toRun.Length - 1; i >= 0; i--)
+            // Pop from the end each time: a handler that registers another (atexit inside a destructor) appends to this
+            // same list, and the new handler runs next, as when the UCRT re-reads its table
+            while (handlers.Count > 0)
             {
-                ExecuteRoutine(toRun[i]);
+                var handler = handlers[^1];
+                handlers.RemoveAt(handlers.Count - 1);
+                ExecuteRoutine(handler);
                 if (_module?.Crashed == true)
                     break; // the module's state can't be trusted any more
             }
