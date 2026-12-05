@@ -79,8 +79,14 @@ namespace MBBSEmu.Memory
 
             public Flat32CodeReader(Flat32MemoryCore memory) => _memory = memory;
 
+            /// <summary>
+            ///     Set when the last decode needed a byte from an unmapped page
+            /// </summary>
+            public bool HitUnmappedMemory { get; private set; }
+
             public void Reset(uint address, int maxBytes)
             {
+                HitUnmappedMemory = false;
                 _address = address;
                 _remaining = maxBytes;
             }
@@ -92,7 +98,10 @@ namespace MBBSEmu.Memory
 
                 var page = _memory._pages[_address >> 16];
                 if (page == null)
+                {
+                    HitUnmappedMemory = true;
                     return -1;
+                }
 
                 _remaining--;
                 var b = page[_address & PAGE_MASK];
@@ -682,12 +691,19 @@ namespace MBBSEmu.Memory
             return DecodeAndCache(eip);
         }
 
+        /// <summary>
+        ///     Whether the most recent (uncached) decode needed bytes from an unmapped page. Invalid decodes are never cached,
+        ///     so for an INVALID instruction this always describes how that instruction was decoded.
+        /// </summary>
+        public bool LastDecodeHitUnmappedMemory { get; private set; }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private Instruction DecodeAndCache(uint eip)
         {
             _codeReader.Reset(eip, MAX_INSTRUCTION_LENGTH);
             _decoder.IP = eip;
             _decoder.Decode(out var instruction);
+            LastDecodeHitUnmappedMemory = _codeReader.HitUnmappedMemory;
 
             // Executing an unmapped page (a NULL or stale function pointer) is an access violation, not an unsupported
             // opcode. (An instruction that only runs into an unmapped page decodes as INVALID, uncached; CpuCore32

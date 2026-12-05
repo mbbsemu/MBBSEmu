@@ -271,7 +271,7 @@ namespace MBBSEmu.HostProcess
             {
                 // A second entry for an identifier that's already loaded is skipped (as LoadModuleNow reports
                 // AlreadyLoaded): loading it would replace, and on failure remove, the working module
-                if (_modules.ContainsKey(m.ModuleIdentifier))
+                if (_modules.Keys.Any(k => string.Equals(k, m.ModuleIdentifier, StringComparison.OrdinalIgnoreCase)))
                 {
                     Logger.Error($"({m.ModuleIdentifier}) Duplicate module entry ignored: a module with this identifier is already loaded");
                     moduleConfigurations.Remove(m);
@@ -1217,15 +1217,6 @@ namespace MBBSEmu.HostProcess
         }
 
         /// <summary>
-        ///     Adds the specified module to the MBBS Host
-        ///
-        ///     This includes:
-        ///     - Patching Relocation Information for Exported Modules
-        ///     - Setting up Module Memory and loading Disassembly
-        ///     - Executing Module "_INIT_" routine
-        /// </summary>
-        /// <param name="module"></param>
-        /// <summary>
         ///     Order to run DllMain in: each DLL after the module DLLs it imports (post-order depth-first from the first
         ///     DLL, then any not reached). Names match case-insensitively, with or without extension; imports of DLLs
         ///     that aren't part of the module (system DLLs) are ignored, and import cycles are broken where found.
@@ -1297,6 +1288,15 @@ namespace MBBSEmu.HostProcess
             module.ModuleConfig.ModuleEnabled = enabledBefore;
         }
 
+        /// <summary>
+        ///     Adds the specified module to the MBBS Host
+        ///
+        ///     This includes:
+        ///     - Patching Relocation Information for Exported Modules
+        ///     - Setting up Module Memory and loading Disassembly
+        ///     - Executing Module "_INIT_" routine
+        /// </summary>
+        /// <param name="module"></param>
         public void AddModule(MbbsModule module)
         {
             Logger.Info($"({module.ModuleIdentifier}) Adding Module...");
@@ -1615,8 +1615,11 @@ namespace MBBSEmu.HostProcess
                 _modules.Remove(moduleIdentifier);
             }
 
-            var exportedFunctionsToRemove = _exportedFunctions.Keys
-                .Where(x => x.StartsWith($"{moduleIdentifier}-", StringComparison.Ordinal))
+            // Exact keys ("{id}-{LIBRARY}"): a prefix match would also take another module's, e.g. "GAME-PLUS-MAJORBBS"
+            // when removing "GAME"
+            var exportedFunctionsToRemove = ExportedLibraryNames
+                .Select(library => $"{moduleIdentifier}-{library}")
+                .Where(_exportedFunctions.ContainsKey)
                 .ToList();
 
             foreach (var exportedFunctionKey in exportedFunctionsToRemove)
@@ -1652,6 +1655,11 @@ namespace MBBSEmu.HostProcess
         /// <param name="module"></param>
         /// <param name="exportedModule"></param>
         /// <returns></returns>
+        /// <summary>
+        ///     The exported libraries GetFunctions creates per module (its "{id}-{LIBRARY}" keys)
+        /// </summary>
+        private static readonly string[] ExportedLibraryNames = { "MAJORBBS", "GALGSBL", "PHAPI", "GALME", "DOSCALLS", "GALMSG" };
+
         private IExportedModule GetFunctions(MbbsModule module, string exportedModule)
         {
             var key = $"{module.ModuleIdentifier}-{exportedModule}";

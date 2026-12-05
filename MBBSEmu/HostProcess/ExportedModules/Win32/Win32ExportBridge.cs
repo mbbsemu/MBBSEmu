@@ -148,6 +148,26 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
         };
 
         /// <summary>
+        ///     WGSERVER.EXE data exports by name (for import libraries that bind by name), mapped to the same host
+        ///     variables as the ordinals in <see cref="WgServerVariables"/>. BGNEDT_PTR isn't listed: "bgnedt" is also a
+        ///     function name, so binding it as data by name would be ambiguous.
+        /// </summary>
+        private static readonly Dictionary<string, string> WgServerVariablesByName = new(StringComparer.OrdinalIgnoreCase)
+        {
+            { "fsdscb", "*FSDSCB" },
+            { "inplen", "INPLEN" },
+            { "input",  "INPUT" },
+            { "margc",  "MARGC" },
+            { "margv",  "MARGV" },
+            { "nterms", "NTERMS" },
+            { "prfptr", "PRFPTR" },
+            { "usaptr", "USAPTR" },
+            { "usrnum", "USRNUM" },
+            { "usrptr", "*USRPTR32" },
+            { "vdaptr", "VDAPTR" },
+        };
+
+        /// <summary>
         ///     Time source for the Win32 time functions: the host's injected clock (FakeClock in tests), so 32-bit modules
         ///     see the same time as the rest of the emulator
         /// </summary>
@@ -381,6 +401,10 @@ namespace MBBSEmu.HostProcess.ExportedModules.Win32
                     if (string.Equals(spec.Name, imp.Name, StringComparison.OrdinalIgnoreCase))
                         return GetOrCreateThunk($"WGSERVER.EXE!{spec.Name}", regs => DispatchWgFunction(spec, regs));
                 }
+
+                // Data variable imported by name: the IAT slot gets the variable's address, as the by-ordinal path does
+                if (WgServerVariablesByName.TryGetValue(imp.Name, out var variable))
+                    return _memory.GetVariablePointer(variable).ToUInt32();
             }
 
             var label = imp.IsByOrdinal ? $"WGSERVER.EXE!#{imp.Ordinal}" : $"WGSERVER.EXE!{imp.Name}";

@@ -245,5 +245,20 @@ namespace MBBSEmu.Tests.Memory
             Action run = () => Run();
             run.Should().Throw<NotImplementedException>();
         }
+
+        [Fact]
+        public void UnsupportedOpcode_NextToAnUnmappedPage_IsStillUnimplemented()
+        {
+            const uint addr = 0x1000FFFE; // UD2 fills the page's last two bytes; the next page is unmapped
+            _memory.EnsureRange(0x10000000, 0x10000);
+            _memory.SetBytes32(addr, new byte[] { 0x0F, 0x0B });
+
+            var cpu = new CpuCore32(new MessageLogger());
+            cpu.Reset(_memory, null, null, null);
+            cpu.PushDWord(Flat32MemoryCore.HALT_SENTINEL);
+            cpu.Registers.EIP = addr;
+            Action run = () => cpu.Run();
+            run.Should().Throw<NotImplementedException>("the opcode's bytes were all mapped");
+        }
 }
 }

@@ -644,5 +644,15 @@ namespace MBBSEmu.Tests.ExportedModules.Win32
             _bridge.ResolveImport("B.DLL", new PEImportEntry { Name = "getdata" }, dlls).Should().Be(0x10102000u);
             _bridge.ResolveImport("b.dll", new PEImportEntry { Name = "GetData" }, dlls).Should().Be(0x10101000u, "DLL names still match ignoring case");
         }
+
+        [Theory]
+        [InlineData("usrnum", "USRNUM")]
+        [InlineData("NTERMS", "NTERMS")]
+        [InlineData("usrptr", "*USRPTR32")]
+        public void WgServerDataImportByName_BindsTheVariablesAddress(string importName, string variable)
+        {
+            var expected = _memory.AllocateVariable(variable, 4).ToUInt32();
+            _bridge.ResolveImport("WGSERVER.EXE", new PEImportEntry { Name = importName }, null).Should().Be(expected);
+        }
 }
 }

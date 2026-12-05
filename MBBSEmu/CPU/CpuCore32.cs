@@ -616,7 +616,7 @@ namespace MBBSEmu.CPU
 
                 default:
                     // An INVALID decode whose bytes run into unmapped memory is an access violation, not a missing opcode
-                    if (_ins.IsInvalid && !_memory.IsRangeAccessible(eip, 15))
+                    if (_ins.IsInvalid && _memory.LastDecodeHitUnmappedMemory)
                         throw new AccessViolationException($"Instruction at 0x{eip:X8} runs into unmapped 32-bit memory");
                     throw new NotImplementedException($"Unimplemented 32-bit x86 instruction at 0x{eip:X8}: {_ins} (Mnemonic={_ins.Mnemonic})");
             }

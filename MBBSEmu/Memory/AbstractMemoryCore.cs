@@ -41,10 +41,6 @@ namespace MBBSEmu.Memory
         }
 
         /// <summary>
-        ///     Registers an already allocated block under a variable name (for allocations larger than AllocateVariable's
-        ///     ushort size), optionally declaring a "*name" pointer variable to it
-        /// </summary>
-        /// <summary>
         ///     Called for every block allocated as a host variable, so memory cores that share their heap with module
         ///     allocations can keep a module from freeing it
         /// </summary>
@@ -52,6 +48,10 @@ namespace MBBSEmu.Memory
         {
         }
 
+        /// <summary>
+        ///     Registers an already allocated block under a variable name (for allocations larger than AllocateVariable's
+        ///     ushort size), optionally declaring a "*name" pointer variable to it
+        /// </summary>
         protected void RegisterVariable(string name, FarPtr pointer, bool declarePointer)
         {
             OnHostVariableAllocated(pointer);
