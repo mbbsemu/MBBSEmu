@@ -4,10 +4,18 @@ using System;
 namespace MBBSEmu.HostProcess.Structs
 {
     /// <summary>
-    ///     File Tagspec Handling Structure (FTG.H)
+    ///     File Tagspec Handling Structure (FTG.H).
+    ///
+    ///     Supports both 16-bit packed (22 bytes) and 32-bit MajorBBS v10 aligned (24 bytes, MSVC /Zp8):
+    ///       +0x00 ( 0): CHAR tagspc[17]        (17B)
+    ///       +0x11 (17): CHAR flags             (1B)
+    ///       +0x12..13 : [32-bit pad 2B]
+    ///       +0x14 (20): INT (*tshndl)(INT)     (4B; at +18 in 16-bit)
+    ///       Total sizeof(struct ftg) = 24 (0x18) in 32-bit, 22 in 16-bit
     /// </summary>
     public class FtgStruct
     {
+        public bool Is32Bit { get; }
 
         /// <summary>
         ///     Application-specific tagspec
@@ -38,18 +46,30 @@ namespace MBBSEmu.HostProcess.Structs
         {
             get
             {
-                ReadOnlySpan<byte> dataSpan = Data;
-                return new FarPtr(dataSpan.Slice(18, 4));
+                var offset = Is32Bit ? 20 : 18;
+                return Is32Bit
+                    ? FarPtr.FromUInt32(BitConverter.ToUInt32(Data, offset))
+                    : new FarPtr(((ReadOnlySpan<byte>)Data).Slice(offset, 4));
             }
-            set => Array.Copy(value.Data, 0, Data, 18, FarPtr.Size);
+            set => Array.Copy(value.Data, 0, Data, Is32Bit ? 20 : 18, FarPtr.Size);
         }
 
         public readonly byte[] Data;
 
         public const ushort Size = 22;
+        public const ushort Size32 = 24;
 
-        public FtgStruct(ReadOnlySpan<byte> data)
+        public static ushort GetSize(bool is32Bit) => is32Bit ? Size32 : Size;
+
+        public FtgStruct(bool is32Bit = false)
         {
+            Is32Bit = is32Bit;
+            Data = new byte[GetSize(is32Bit)];
+        }
+
+        public FtgStruct(ReadOnlySpan<byte> data, bool is32Bit = false)
+        {
+            Is32Bit = is32Bit;
             Data = data.ToArray();
         }
 
@@ -91,7 +111,7 @@ namespace MBBSEmu.HostProcess.Structs
             TSHNXT = 4,
 
             /// <summary>
-            /// check download permission & begin (1=ok 0=denied)
+            /// check download permission &amp; begin (1=ok 0=denied)
             /// </summary>
             TSHBEG = 5,
 

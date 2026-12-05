@@ -47,6 +47,12 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private protected readonly ITextVariableService _textVariableService;
         public ICpuRegisters Registers;
 
+        /// <summary>
+        ///     When executing a 32-bit PE module, maps 16-bit word parameter ordinals
+        ///     to byte offsets from ESP + 4 on the 32-bit cdecl stack.
+        /// </summary>
+        internal int[] ActiveArgMap32 { get; set; }
+
         public MbbsModule Module;
 
         /// <summary>
@@ -135,6 +141,16 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private protected string GetLocalVariableName(string variableName) =>
             $"{variableName}{GetLocalVariableOrdinal(variableName)}";
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private protected uint GetParameterAddress32(int parameterOrdinal)
+        {
+            var map = ActiveArgMap32;
+            var byteOffset = (map != null && (uint)parameterOrdinal < (uint)map.Length)
+                ? map[parameterOrdinal]
+                : parameterOrdinal * 4;
+            return Registers.ESP + 4u + (uint)byteOffset;
+        }
+
         /// <summary>
         ///     Sets the parameter by ordinal passed into the routine
         /// </summary>
@@ -144,6 +160,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected void SetParameter(int parameterOrdinal, ushort value)
         {
+            if (Module.Is32Bit)
+            {
+                Module.FlatMemory.SetWord32(GetParameterAddress32(parameterOrdinal), value);
+                return;
+            }
             Module.Memory.SetWord(Registers.SS, GetParameterOffset(parameterOrdinal), value);
         }
 
@@ -156,6 +177,11 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected void SetParameterPointer(int parameterOrdinal, FarPtr value)
         {
+            if (Module.Is32Bit)
+            {
+                Module.FlatMemory.SetDWord32(GetParameterAddress32(parameterOrdinal), value.ToUInt32());
+                return;
+            }
             SetParameter(parameterOrdinal, value.Offset);
             SetParameter(parameterOrdinal + 1, value.Segment);
         }
@@ -168,14 +194,67 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected ushort GetParameter(int parameterOrdinal)
         {
+            if (Module.Is32Bit)
+                return Module.FlatMemory.GetWord32(GetParameterAddress32(parameterOrdinal));
             return Module.Memory.GetWord(Registers.SS, GetParameterOffset(parameterOrdinal));
+        }
+
+        /// <summary>
+        ///     Gets a size or count parameter. 16-bit: the same as GetParameter. 32-bit: the argument is a 32-bit int, and
+        ///     these host routines can only honour 16-bit sizes, so a value that doesn't fit 16 bits (signed or unsigned)
+        ///     fails instead of being truncated into a smaller, wrong size.
+        /// </summary>
+        private protected ushort GetParameterSize(int parameterOrdinal)
+        {
+            if (!Module.Is32Bit)
+                return GetParameter(parameterOrdinal);
+
+            var value = Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal));
+            if (!TryNarrowSize(value, out var size))
+                throw new ArgumentOutOfRangeException(nameof(parameterOrdinal),
+                    $"Size/count argument {parameterOrdinal} is 0x{value:X8}, which doesn't fit the 16-bit host routine");
+            return size;
+        }
+
+        /// <summary>
+        ///     Narrows a 32-bit int size/count to 16 bits when it fits: 0..0xFFFF, or a negative value -32768..-1 (whose low
+        ///     word is what a 16-bit caller would have passed)
+        /// </summary>
+        internal static bool TryNarrowSize(uint value, out ushort size)
+        {
+            size = (ushort)value;
+            var fitsUnsigned = value <= ushort.MaxValue;
+            var fitsSignedNegative = (int)value < 0 && (int)value >= short.MinValue;
+            return fitsUnsigned || fitsSignedNegative;
         }
 
         /// <summary>
         ///     Gets the boolean parameter by ordinal passed into the routine
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private protected bool GetParameterBool(int parameterOrdinal) => GetParameter(parameterOrdinal) != 0;
+        private protected bool GetParameterBool(int parameterOrdinal) =>
+            Module.Is32Bit ? GetParameterULong(parameterOrdinal) != 0 : GetParameter(parameterOrdinal) != 0;
+
+        /// <summary>
+        ///     Writes a C `int` host variable (4 bytes in 32-bit mode, 2 bytes in 16-bit mode).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private protected void SetInt(string variableName, int value)
+        {
+            if (Module.Is32Bit)
+                Module.Memory.SetDWord(variableName, (uint)value);
+            else
+                Module.Memory.SetWord(variableName, (ushort)value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private protected void SetInt(FarPtr pointer, int value)
+        {
+            if (Module.Is32Bit)
+                Module.Memory.SetDWord(pointer, (uint)value);
+            else
+                Module.Memory.SetWord(pointer, (ushort)value);
+        }
 
         /// <summary>
         ///     Gets the parameter pointer by ordinal passed into the routine
@@ -185,6 +264,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected FarPtr GetParameterPointer(int parameterOrdinal)
         {
+            if (Module.Is32Bit)
+                return FarPtr.FromUInt32(Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal)));
             return new FarPtr(GetParameter(parameterOrdinal + 1), GetParameter(parameterOrdinal));
         }
 
@@ -196,6 +277,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected int GetParameterLong(int parameterOrdinal)
         {
+            if (Module.Is32Bit)
+                return (int)Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal));
             return GetParameter(parameterOrdinal) | (GetParameter(parameterOrdinal + 1) << 16);
         }
 
@@ -207,6 +290,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected uint GetParameterULong(int parameterOrdinal)
         {
+            if (Module.Is32Bit)
+                return Module.FlatMemory.GetDWord32(GetParameterAddress32(parameterOrdinal));
             return (uint)(GetParameter(parameterOrdinal) | (GetParameter(parameterOrdinal + 1) << 16));
         }
 
@@ -218,6 +303,8 @@ namespace MBBSEmu.HostProcess.ExportedModules
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private protected double GetParameterDouble(int parameterOrdinal)
         {
+            if (Module.Is32Bit)
+                return BitConverter.ToDouble(Module.Memory.GetArray(FarPtr.FromUInt32(GetParameterAddress32(parameterOrdinal)), 8));
             return BitConverter.ToDouble(Module.Memory.GetArray(Registers.SS, GetParameterOffset(parameterOrdinal), 8));
         }
 
@@ -277,6 +364,19 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private protected ReadOnlySpan<byte> FormatPrintf(ReadOnlySpan<byte> stringToParse, ushort startingParameterOrdinal, bool isVsPrintf = false,
             bool suppressNullCharacters = false)
         {
+            if (Module.Is32Bit)
+            {
+                var firstArgument32 = isVsPrintf
+                    ? GetParameterPointer(startingParameterOrdinal)
+                    : FarPtr.FromUInt32(GetParameterAddress32(startingParameterOrdinal));
+
+                return PrintfFormatter.Format(stringToParse,
+                    new PrintfArgumentReader(Module.Memory, firstArgument32, Registers.DS, is32Bit: true),
+                    Module.Memory,
+                    segment => Module.FlatMemory?.IsPageAccessible(segment) ?? true,
+                    pointer => _logger.Error($"({Module.ModuleIdentifier}) Invalid Pointer: {pointer}"), suppressNullCharacters);
+            }
+
             var firstArgument = isVsPrintf
                 ? GetParameterPointer(startingParameterOrdinal)
                 : new FarPtr(Registers.SS, GetParameterOffset(startingParameterOrdinal));
@@ -338,7 +438,9 @@ namespace MBBSEmu.HostProcess.ExportedModules
                         continue;
 
                     var resultRegisters = Module.Execute(currentTextVar.varrou, ChannelNumber, true, true, null, 0xF100);
-                    var variableData = Module.Memory.GetString(resultRegisters.DX, resultRegisters.AX, true);
+                    var variableData = Module.Is32Bit
+                        ? Module.Memory.GetString(FarPtr.FromUInt32(resultRegisters.EAX), true)
+                        : Module.Memory.GetString(resultRegisters.DX, resultRegisters.AX, true);
 #if DEBUG
                     _logger.Debug(($"({Module.ModuleIdentifier}) Processing Text Variable {txtvar} ({currentTextVar.varrou}): {BitConverter.ToString(variableData.ToArray()).Replace("-", " ")}"));
 #endif
@@ -603,9 +705,15 @@ namespace MBBSEmu.HostProcess.ExportedModules
         private protected void BtrieveSetupGlobalPointer(string variableName, string fileName, ushort baseSegment)
         {
             //Construct Pointer for Btrieve Struct and Name/Data pointers
-            var btrievePointer = new FarPtr(baseSegment, 0x0); //Btrieve Struct
-            var btrieveNamePointer = new FarPtr(baseSegment, 0x100); //File Name Pointer
-            var btrieveDataPointer = new FarPtr(baseSegment, 0x200); //Record Data Pointer
+            var btrievePointer = Module.Is32Bit
+                ? Module.Memory.GetOrAllocateVariablePointer($"{variableName}_STRUCT", BtvFileStruct.Size32)
+                : new FarPtr(baseSegment, 0x0); //Btrieve Struct
+            var btrieveNamePointer = Module.Is32Bit
+                ? Module.Memory.GetOrAllocateVariablePointer($"{variableName}_NAME", 256)
+                : new FarPtr(baseSegment, 0x100); //File Name Pointer
+            var btrieveDataPointer = Module.Is32Bit
+                ? Module.Memory.GetOrAllocateVariablePointer($"{variableName}_DATA", 8192)
+                : new FarPtr(baseSegment, 0x200); //Record Data Pointer
 
             //Some Btrieve Processors can be declared elsewhere in the system, so verify the processor doesn't already exist before creating
             if (!_globalCache.ContainsKey($"{variableName}-PROCESSOR"))
@@ -614,6 +722,22 @@ namespace MBBSEmu.HostProcess.ExportedModules
             //Setup the Pointer to the Global Address -- ensuring each module is referencing the same Pointer & Processor
             if (!_globalCache.ContainsKey($"{variableName}-POINTER"))
                 _globalCache.Set($"{variableName}-POINTER", btrievePointer);
+
+            if (Module.Is32Bit)
+            {
+                //If we've already setup the local reference, bail
+                if (Module.Memory.TryGetVariablePointer(variableName, out _)) return;
+
+                var newBtvStruct = new BtvFileStruct(true) { filenam = btrieveNamePointer, reclen = 8192, data = btrieveDataPointer };
+                Module.Memory.SetArray(btrievePointer, newBtvStruct.Data);
+                Module.Memory.SetArray(btrieveNamePointer, Encoding.ASCII.GetBytes($"{fileName}\0"));
+
+                BtrieveSaveProcessor(btrievePointer, _globalCache.Get<BtrieveFileProcessor>($"{variableName}-PROCESSOR"));
+
+                var localPointer32 = Module.Memory.GetOrAllocateVariablePointer(variableName, FarPtr.Size);
+                Module.Memory.SetPointer(localPointer32, btrievePointer);
+                return;
+            }
 
             //If the Module doesn't already have this Global Btrieve Pointer setup in memory, set it up
             if (!Module.ProtectedMemory.HasSegment(baseSegment))

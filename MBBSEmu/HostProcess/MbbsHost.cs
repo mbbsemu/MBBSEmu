@@ -6,6 +6,7 @@ using MBBSEmu.DOS;
 using MBBSEmu.Extensions;
 using MBBSEmu.HostProcess.Enums;
 using MBBSEmu.HostProcess.ExportedModules;
+using MBBSEmu.HostProcess.ExportedModules.Win32;
 using MBBSEmu.HostProcess.GlobalRoutines;
 using MBBSEmu.HostProcess.HostRoutines;
 using MBBSEmu.HostProcess.Structs;
@@ -265,9 +266,32 @@ namespace MBBSEmu.HostProcess
         /// </summary>
         public void Start(List<ModuleConfiguration> moduleConfigurations)
         {
-            //Load Modules
-            foreach (var m in moduleConfigurations)
-                AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
+            //Load Modules; one whose initialization fails (e.g. a 32-bit DllMain) is left out rather than stopping startup
+            foreach (var m in moduleConfigurations.ToList())
+            {
+                // A second entry for an identifier that's already loaded is skipped (as LoadModuleNow reports
+                // AlreadyLoaded): loading it would replace, and on failure remove, the working module
+                if (_modules.Keys.Any(k => string.Equals(k, m.ModuleIdentifier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Logger.Error($"({m.ModuleIdentifier}) Duplicate module entry ignored: a module with this identifier is already loaded");
+                    moduleConfigurations.Remove(m);
+                    continue;
+                }
+
+                try
+                {
+                    AddModule(new MbbsModule(_fileUtility, Clock, Logger, m, null, _messagingCenter));
+                }
+                catch (Exception e)
+                {
+                    // Any failure (a DllMain that fails, a malformed PE32 image, NE/PE mixing, an import that won't
+                    // resolve) leaves this module out, as LoadModuleNow does for modules loaded later. Duplicates were
+                    // skipped above, so anything registered under this identifier is the instance that failed.
+                    Logger.Error($"({m.ModuleIdentifier}) Unable to load module: {e.Message}; removing it");
+                    moduleConfigurations.Remove(m);
+                    RemoveModuleArtifacts(m.ModuleIdentifier);
+                }
+            }
 
             //Remove any modules that did not properly initialize
             var modulesToRemove = _modules.Values
@@ -533,6 +557,7 @@ namespace MBBSEmu.HostProcess
 
             // let modules clean themselves up
             CallModuleRoutine("finrou", module => Logger.Info($"Calling shutdown routine on module {module.ModuleIdentifier}"));
+            DetachPe32Modules();
 
             //clean up modules
             foreach (var module in _modules.Values.ToList())
@@ -552,8 +577,7 @@ namespace MBBSEmu.HostProcess
             {
                 if (!m.MainModuleDll.EntryPoints.TryGetValue(routine, out var routineEntryPoint)) continue;
 
-                if (routineEntryPoint.Segment != 0 &&
-                    routineEntryPoint.Offset != 0)
+                if (IsRoutineRegistered(m, routineEntryPoint))
                 {
 #if DEBUG
                     Logger.Info($"Calling {routine} on module {m.ModuleIdentifier} for channel {channel}");
@@ -802,11 +826,20 @@ namespace MBBSEmu.HostProcess
             .ToList();
 
         /// <summary>
+        ///     Whether a module routine pointer is set. A 32-bit flat address can have a low word of 0 (0x10010000), so any
+        ///     non-null flat pointer counts. A 16-bit routine can start at offset 0 of its code segment (0003:0000), so any
+        ///     non-zero segment counts; segment 0 is never code.
+        /// </summary>
+        internal static bool IsRoutineRegistered(MbbsModule module, FarPtr routine) => module.Is32Bit
+            ? !routine.IsNull()
+            : routine.Segment != 0;
+
+        /// <summary>
         ///     Modules with a Login Routine, in the order they're called
         /// </summary>
         private List<MbbsModule> LogonModules() => EnabledModules()
             .Where(m => m.MainModuleDll.EntryPoints.TryGetValue("lonrou", out var lonrou) &&
-                        lonrou.Segment != 0 && lonrou.Offset != 0)
+                        IsRoutineRegistered(m, lonrou))
             .ToList();
 
         /// <summary>
@@ -1185,6 +1218,78 @@ namespace MBBSEmu.HostProcess
         }
 
         /// <summary>
+        ///     Order to run DllMain in: each DLL after the module DLLs it imports (post-order depth-first from the first
+        ///     DLL, then any not reached). Names match case-insensitively, with or without extension; imports of DLLs
+        ///     that aren't part of the module (system DLLs) are ignored, and import cycles are broken where found.
+        /// </summary>
+        internal static List<int> DllInitializationOrder(IReadOnlyList<(string Name, IEnumerable<string> Imports)> dlls)
+        {
+            static string Key(string name) => Path.GetFileNameWithoutExtension(name ?? string.Empty).ToUpperInvariant();
+
+            var indexByName = new Dictionary<string, int>();
+            for (var i = 0; i < dlls.Count; i++)
+                indexByName.TryAdd(Key(dlls[i].Name), i);
+
+            var order = new List<int>(dlls.Count);
+            var state = new byte[dlls.Count]; // 0 = unvisited, 1 = visiting, 2 = done
+
+            void Visit(int i)
+            {
+                if (state[i] != 0)
+                    return; // done, or a cycle back to a DLL being visited
+                state[i] = 1;
+                foreach (var import in dlls[i].Imports)
+                {
+                    if (indexByName.TryGetValue(Key(import), out var dependency))
+                        Visit(dependency);
+                }
+                state[i] = 2;
+                order.Add(i);
+            }
+
+            for (var i = 0; i < dlls.Count; i++)
+                Visit(i);
+            return order;
+        }
+
+        /// <summary>
+        ///     Unloads enabled 32-bit modules the way Windows does at process exit: DllMain(DLL_PROCESS_DETACH) for each DLL in
+        ///     reverse initialization order (the CRT runs the DLL's atexit handlers and static destructors there), then the
+        ///     process-wide _crt_atexit handlers
+        /// </summary>
+        private void DetachPe32Modules()
+        {
+            // Every module whose DLLs attached is owed a detach, including one a sysop disabled; only a crashed module
+            // (whose state can't be trusted) is skipped
+            foreach (var module in _modules.Values.Where(m => m.Is32Bit && m.Win32Bridge != null && m.AttachedPe32Dlls.Count > 0 && !m.Crashed).ToList())
+                DetachPe32Dlls(module);
+        }
+
+        /// <summary>
+        ///     Sends DllMain(DLL_PROCESS_DETACH) to the module's attached DLLs in reverse attach order, then runs the
+        ///     process-wide atexit handlers. A crash here (a faulting static destructor) still writes a crash report, but
+        ///     doesn't leave the module disabled in its configuration for the next start or the nightly reload.
+        /// </summary>
+        private static void DetachPe32Dlls(MbbsModule module)
+        {
+            var enabledBefore = module.ModuleConfig.ModuleEnabled;
+
+            for (var i = module.AttachedPe32Dlls.Count - 1; i >= 0 && !module.Crashed; i--)
+            {
+                var dll = module.AttachedPe32Dlls[i];
+                var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
+                var args = new Queue<uint>(new[] { 0u, 0u, dll.PeFile.LoadedImageBase }); // DLL_PROCESS_DETACH = 0
+                module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+            }
+            module.AttachedPe32Dlls.Clear();
+
+            if (!module.Crashed)
+                module.Win32Bridge.RunProcessExitHandlers();
+
+            module.ModuleConfig.ModuleEnabled = enabledBefore;
+        }
+
+        /// <summary>
         ///     Adds the specified module to the MBBS Host
         ///
         ///     This includes:
@@ -1196,7 +1301,7 @@ namespace MBBSEmu.HostProcess
         public void AddModule(MbbsModule module)
         {
             Logger.Info($"({module.ModuleIdentifier}) Adding Module...");
-            Logger.Info($"({module.ModuleIdentifier}) CRC32: {module.MainModuleDll.File.CRC32}");
+            Logger.Info($"({module.ModuleIdentifier}) CRC32: {module.MainModuleDll.CRC32}");
 
             //Setup Exported Modules
             module.ExportedModuleDictionary.Add(Majorbbs.Segment, GetFunctions(module, "MAJORBBS"));
@@ -1206,31 +1311,109 @@ namespace MBBSEmu.HostProcess
             module.ExportedModuleDictionary.Add(Doscalls.Segment, GetFunctions(module, "DOSCALLS"));
             module.ExportedModuleDictionary.Add(Galmsg.Segment, GetFunctions(module, "GALMSG"));
 
-            //Patch Relocation Information to Bytecode
-            PatchRelocation(module);
-
-            //Run Segments through AOT Decompiler & add them to Memory
-            for (var i = 0; i < module.ModuleDlls.Count; i++)
+            if (module.Is32Bit)
             {
-                var dll = module.ModuleDlls[i];
+                module.Win32Bridge = new Win32ExportBridge(
+                    module,
+                    module.FlatMemory,
+                    (Majorbbs)module.ExportedModuleDictionary[Majorbbs.Segment],
+                    (Galgsbl)module.ExportedModuleDictionary[Galgsbl.Segment],
+                    Logger,
+                    Clock);
 
-                //Only add the main module to the Modules List
-                if (i == 0)
-                    _modules[module.ModuleIdentifier] = module;
-
-                foreach (var seg in dll.File.SegmentTable)
+                for (var i = 0; i < module.ModuleDlls.Count; i++)
                 {
-                    var originalOrdinal = seg.Ordinal;
-                    seg.Ordinal += dll.SegmentOffset;
-                    module.ProtectedMemory.AddSegment(seg);
-                    Logger.Debug($"({module.ModuleIdentifier}:{dll.File.FileName}:{originalOrdinal}) Segment {seg.Ordinal} ({seg.Data.Length} bytes) loaded!");
+                    var dll = module.ModuleDlls[i];
+                    if (i == 0)
+                        _modules[module.ModuleIdentifier] = module;
+
+                    var loadBase = module.FlatMemory.MapPEImage(dll.PeFile);
+                    Logger.Debug($"({module.ModuleIdentifier}:{dll.FileName}) PE32 image mapped at 0x{loadBase:X8} ({dll.PeFile.SizeOfImage} bytes)");
+
+                    dll.StateCode = (short)(_modules.Count * 10 + i);
+
+                    var initExport = dll.PeFile.Exports.FirstOrDefault(x =>
+                        x.Rva != 0 &&
+                        !string.IsNullOrEmpty(x.Name) &&
+                        x.Name.StartsWith("_INIT__", StringComparison.OrdinalIgnoreCase));
+                    if (initExport != null)
+                    {
+                        var initPtr = FarPtr.FromUInt32(loadBase + initExport.Rva);
+                        Logger.Debug($"({module.ModuleIdentifier}) Located 32-bit _INIT__: {initExport.Name} at 0x{initPtr.ToUInt32():X8}");
+                        dll.EntryPoints["_INIT_"] = initPtr;
+                    }
+                    else if (i == 0)
+                    {
+                        // Without _INIT_ the module never registers itself, and the "not properly initialized" checks
+                        // (which look for exactly one entry point) wouldn't catch it
+                        throw new ModuleInitializationException(
+                            $"({module.ModuleIdentifier}) Unable to locate _INIT__ export in main PE32 DLL {dll.FileName}");
+                    }
                 }
 
-                dll.StateCode = (short)(_modules.Count * 10 + i);
+                // Resolve PE32 IATs across all loaded DLLs
+                foreach (var dll in module.ModuleDlls)
+                    module.Win32Bridge.ResolveImports(dll.PeFile, module.ModuleDlls);
+
+                // Run DllMain(hinstDLL, DLL_PROCESS_ATTACH = 1, lpvReserved = 0), dependencies first like the Windows
+                // loader, so a DLL's static initializers can call into peers whose CRT is already set up
+                var initializationOrder = DllInitializationOrder(module.ModuleDlls
+                    .Select(d => (d.FileName, d.PeFile?.DependencyDllNames ?? Enumerable.Empty<string>()))
+                    .ToList());
+                foreach (var dll in initializationOrder.Select(i => module.ModuleDlls[i]))
+                {
+                    if (dll.PeFile.AddressOfEntryPoint != 0)
+                    {
+                        var dllMainVa = dll.PeFile.LoadedImageBase + dll.PeFile.AddressOfEntryPoint;
+                        var args = new Queue<uint>(new[] { 0u, 1u, dll.PeFile.LoadedImageBase });
+                        var dllMainResult = module.Execute32(FarPtr.FromUInt32(dllMainVa), ushort.MaxValue, bypassSetState: true, initialStackValues32: args);
+
+                        //DllMain returning FALSE, or crashing (Execute32 sets LastExecutionCrashed and disables the module),
+                        //means the CRT isn't initialized: running _INIT_ on top of that would only crash again against half-initialized state
+                        if (module.LastExecutionCrashed || dllMainResult.EAX == 0)
+                        {
+                            // DLLs that already attached (and may have registered atexit handlers or opened files in their
+                            // initializers) still get their DLL_PROCESS_DETACH, unless the module crashed
+                            if (!module.Crashed)
+                                DetachPe32Dlls(module);
+
+                            module.ModuleConfig.ModuleEnabled = false;
+                            throw new ModuleInitializationException(
+                                $"({module.ModuleIdentifier}:{dll.FileName}) DllMain failed (EAX={dllMainResult.EAX}); _INIT_ not run");
+                        }
+
+                        module.AttachedPe32Dlls.Add(dll);
+                    }
+                }
+            }
+            else
+            {
+                //Patch Relocation Information to Bytecode
+                PatchRelocation(module);
+
+                //Run Segments through AOT Decompiler & add them to Memory
+                for (var i = 0; i < module.ModuleDlls.Count; i++)
+                {
+                    var dll = module.ModuleDlls[i];
+
+                    //Only add the main module to the Modules List
+                    if (i == 0)
+                        _modules[module.ModuleIdentifier] = module;
+
+                    foreach (var seg in dll.File.SegmentTable)
+                    {
+                        var originalOrdinal = seg.Ordinal;
+                        seg.Ordinal += dll.SegmentOffset;
+                        module.ProtectedMemory.AddSegment(seg);
+                        Logger.Debug($"({module.ModuleIdentifier}:{dll.File.FileName}:{originalOrdinal}) Segment {seg.Ordinal} ({seg.Data.Length} bytes) loaded!");
+                    }
+
+                    dll.StateCode = (short)(_modules.Count * 10 + i);
+                }
             }
 
             //Run INIT
-            foreach (var dll in module.ModuleDlls.OrderBy(m => m.File.FileName))
+            foreach (var dll in module.ModuleDlls.OrderBy(m => m.FileName))
             {
                 if (!dll.EntryPoints.TryGetValue("_INIT_", out var entryPointer))
                     continue;
@@ -1424,12 +1607,20 @@ namespace MBBSEmu.HostProcess
         {
             if (_modules.TryGetValue(moduleIdentifier, out var module))
             {
+                // A 32-bit module removed for any reason (e.g. "not properly initialized") after its DLLs attached is
+                // still owed DLL_PROCESS_DETACH, so its atexit handlers and static destructors run
+                if (module.Is32Bit && module.Win32Bridge != null && module.AttachedPe32Dlls.Count > 0 && !module.Crashed)
+                    DetachPe32Dlls(module);
+
                 module.Dispose();
                 _modules.Remove(moduleIdentifier);
             }
 
-            var exportedFunctionsToRemove = _exportedFunctions.Keys
-                .Where(x => x.StartsWith($"{moduleIdentifier}-", StringComparison.Ordinal))
+            // Exact keys ("{id}-{LIBRARY}"): a prefix match would also take another module's, e.g. "GAME-PLUS-MAJORBBS"
+            // when removing "GAME"
+            var exportedFunctionsToRemove = ExportedLibraryNames
+                .Select(library => $"{moduleIdentifier}-{library}")
+                .Where(_exportedFunctions.ContainsKey)
                 .ToList();
 
             foreach (var exportedFunctionKey in exportedFunctionsToRemove)
@@ -1450,8 +1641,16 @@ namespace MBBSEmu.HostProcess
         private ushort Run(string moduleName, FarPtr routine, ushort channelNumber, bool simulateCallFar = false, Queue<ushort> initialStackValues = null)
         {
             var resultRegisters = _modules[moduleName].Execute(routine, channelNumber, simulateCallFar, false, initialStackValues);
+
+            // AX, not EAX, for 32-bit modules too: module routines (sttrou, lonrou, stsrou, ...) return GBOOL, and a 32-bit
+            // module can leave junk in the upper half of EAX (the 32-bit integration tests fail when EAX is used)
             return resultRegisters.AX;
         }
+
+        /// <summary>
+        ///     The exported libraries GetFunctions creates per module (its "{id}-{LIBRARY}" keys)
+        /// </summary>
+        private static readonly string[] ExportedLibraryNames = { "MAJORBBS", "GALGSBL", "PHAPI", "GALME", "DOSCALLS", "GALMSG" };
 
         /// <summary>
         ///     Returns the specified Exported Module for the specified MajorBBS Module
@@ -1462,6 +1661,7 @@ namespace MBBSEmu.HostProcess
         /// <param name="module"></param>
         /// <param name="exportedModule"></param>
         /// <returns></returns>
+
         private IExportedModule GetFunctions(MbbsModule module, string exportedModule)
         {
             var key = $"{module.ModuleIdentifier}-{exportedModule}";
@@ -1812,6 +2012,7 @@ namespace MBBSEmu.HostProcess
 
             CallModuleRoutine("mcurou", module => Logger.Info($"Calling nightly cleanup routine on module {module.ModuleIdentifier}"));
             CallModuleRoutine("finrou", module => Logger.Info($"Calling finish-up (sys-shutdown) routine on module {module.ModuleIdentifier}"));
+            DetachPe32Modules();
 
             //Save current module config
             var moduleConfigurations = (from m in _modules select m.Value.ModuleConfig).ToList();

@@ -200,5 +200,33 @@ namespace MBBSEmu.Tests.Memory
             (FarPtr.Empty >= FarPtr.Empty).Should().BeTrue();
             (FarPtr.Empty <= FarPtr.Empty).Should().BeTrue();
         }
+
+        [Fact]
+        public void SegmentedArithmeticWrapsWithinSegment()
+        {
+            var ptr = new FarPtr(0x0010, 0xFFF8);
+            (ptr + 16).Should().Be(new FarPtr(0x0010, 0x0008));
+            (new FarPtr(0x0010, 0x0002) - 4).Should().Be(new FarPtr(0x0010, 0xFFFE));
+        }
+
+        [Fact]
+        public void FlatArithmeticCarriesIntoHighWord()
+        {
+            var ptr = FarPtr.FromUInt32(0x002FFFF8);
+            ptr.IsFlat.Should().BeTrue();
+
+            (ptr + 16).ToUInt32().Should().Be(0x00300008u);
+            (ptr + (ushort)16).ToUInt32().Should().Be(0x00300008u);
+            (FarPtr.FromUInt32(0x00300002) - 4).ToUInt32().Should().Be(0x002FFFFEu);
+
+            var inc = FarPtr.FromUInt32(0x0001FFFF);
+            inc++;
+            inc.ToUInt32().Should().Be(0x00020000u);
+
+            (ptr + 16).IsFlat.Should().BeTrue();
+            new FarPtr(ptr).IsFlat.Should().BeTrue();
+            (ptr + new FarPtr(0, 16)).IsFlat.Should().BeTrue();
+            (new FarPtr(0, 16) + ptr).IsFlat.Should().BeTrue();
+        }
     }
 }

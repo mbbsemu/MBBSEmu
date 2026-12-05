@@ -265,7 +265,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
 
         public void SetState(ushort channelNumber)
         {
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("USRNUM"), channelNumber);
+            SetInt("USRNUM", (short)channelNumber);
         }
 
         /// <summary>
@@ -352,7 +352,7 @@ namespace MBBSEmu.HostProcess.ExportedModules
             //Status Change
             //Set the Memory Value
             channel.Status.Enqueue(status);
-            Module.Memory.SetWord(Module.Memory.GetVariablePointer("STATUS"), (ushort)status);
+            SetInt("STATUS", (int)status);
 
 #if DEBUG
             _logger.Debug($"Injecting Status {status} on channel {channelNumber}");

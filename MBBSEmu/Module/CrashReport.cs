@@ -52,9 +52,9 @@ namespace MBBSEmu.Module
             //Module Information
             crashReportVariables.Add(_moduleToReport.ModuleIdentifier);
             crashReportVariables.Add(_moduleToReport.ModulePath);
-            crashReportVariables.Add(_moduleToReport.MainModuleDll.File.FileName);
-            crashReportVariables.Add(_moduleToReport.MainModuleDll.File.FileContent.Length.ToString());
-            crashReportVariables.Add(_moduleToReport.MainModuleDll.File.CRC32);
+            crashReportVariables.Add(_moduleToReport.MainModuleDll.FileName);
+            crashReportVariables.Add(_moduleToReport.MainModuleDll.FileLength.ToString());
+            crashReportVariables.Add(_moduleToReport.MainModuleDll.CRC32);
 
             //Exception Information
             crashReportVariables.Add(_exception.Message);
@@ -63,7 +63,10 @@ namespace MBBSEmu.Module
             //CPU Instruction
             try
             {
-                crashReportVariables.Add(_moduleToReport.Memory.GetInstruction(_registers.CS, _registers.IP).ToString());
+                if (_moduleToReport.Is32Bit && _moduleToReport.FlatMemory != null)
+                    crashReportVariables.Add(_moduleToReport.FlatMemory.GetInstruction32(_registers.EIP).ToString());
+                else
+                    crashReportVariables.Add(_moduleToReport.Memory.GetInstruction(_registers.CS, _registers.IP).ToString());
             }
             catch
             {
@@ -72,9 +75,26 @@ namespace MBBSEmu.Module
 
 
             //Registers
-            crashReportVariables.Add(_registers.ToString());
-            crashReportVariables.Add(_moduleToReport.Memory.GetMemorySegment(0)
-                .ToHexString(_registers.BP, (ushort)(_registers.BP - _registers.SP)));
+            crashReportVariables.Add(_registers?.ToString() ?? string.Empty);
+            try
+            {
+                if (_moduleToReport.Is32Bit && _moduleToReport.FlatMemory != null && _registers != null)
+                {
+                    var stackBytes = _registers.EBP >= _registers.ESP
+                        ? (int)Math.Min(_registers.EBP - _registers.ESP, 256u)
+                        : 64;
+                    crashReportVariables.Add(BitConverter.ToString(_moduleToReport.FlatMemory.GetBytes32(_registers.ESP, stackBytes).ToArray()));
+                }
+                else
+                {
+                    crashReportVariables.Add(_moduleToReport.Memory.GetMemorySegment(0)
+                        .ToHexString(_registers.BP, (ushort)(_registers.BP - _registers.SP)));
+                }
+            }
+            catch
+            {
+                crashReportVariables.Add("Exception retrieving stack dump");
+            }
 
             var crashTemplate = new ResourceManager().GetString("MBBSEmu.Assets.crashReportTemplate.txt");
 

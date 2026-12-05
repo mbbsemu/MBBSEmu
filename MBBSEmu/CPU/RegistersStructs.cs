@@ -224,29 +224,37 @@ namespace MBBSEmu.CPU
         [FieldOffset(38)]
         public ushort CS;
         [FieldOffset(40)]
+        public uint EIP;
+        [FieldOffset(40)]
         public ushort IP;
 
-        [FieldOffset(42)]
-        public bool CarryFlag;
-        [FieldOffset(43)]
-        public bool SignFlag;
         [FieldOffset(44)]
-        public bool OverflowFlag;
+        public bool CarryFlag;
         [FieldOffset(45)]
-        public bool ZeroFlag;
+        public bool SignFlag;
         [FieldOffset(46)]
-        public bool DirectionFlag;
+        public bool OverflowFlag;
         [FieldOffset(47)]
-        public bool AuxiliaryCarryFlag;
+        public bool ZeroFlag;
         [FieldOffset(48)]
-        public bool InterruptFlag;
+        public bool DirectionFlag;
         [FieldOffset(49)]
+        public bool AuxiliaryCarryFlag;
+        [FieldOffset(50)]
+        public bool InterruptFlag;
+        [FieldOffset(51)]
         public bool Halt;
 
-        [FieldOffset(50)]
+        [FieldOffset(52)]
         public FpuRegistersStruct Fpu;
-        [FieldOffset(54)]
+        [FieldOffset(56)]
         public bool ParityFlag;
+        [FieldOffset(58)]
+        public ushort FS;
+        [FieldOffset(60)]
+        public ushort GS;
+        [FieldOffset(64)]
+        public uint EFlagsHigh;
 
         public ushort F()
         {
@@ -266,6 +274,13 @@ namespace MBBSEmu.CPU
 
         public uint EF() => F();
 
+        /// <summary>
+        ///     EFLAGS for the 32-bit core, including the modifiable AC (bit 18) and ID (bit 21) bits. Only CpuCore32 uses
+        ///     these: it implements CPUID, so letting software toggle ID is correct there, while the 16-bit core (no CPUID)
+        ///     must keep ID fixed so CPUID detection fails as on a pre-CPUID processor.
+        /// </summary>
+        public uint EF32() => F() | EFlagsHigh;
+
         public void SetF(ushort flags)
         {
             CarryFlag = flags.IsFlagSet((ushort)EnumFlags.CF);
@@ -279,6 +294,15 @@ namespace MBBSEmu.CPU
         }
 
         public void SetEF(uint flags) => SetF((ushort)flags);
+
+        /// <summary>
+        ///     Sets EFLAGS for the 32-bit core, keeping the modifiable AC and ID bits (see <see cref="EF32"/>)
+        /// </summary>
+        public void SetEF32(uint flags)
+        {
+            SetF((ushort)flags);
+            EFlagsHigh = flags & 0x00240000u;
+        }
 
         /// <summary>
         ///     Gets Value based on the specified Register
@@ -326,6 +350,7 @@ namespace MBBSEmu.CPU
                 Register.EBP => EBP,
                 Register.EDI => EDI,
                 Register.ESI => ESI,
+                Register.EIP => EIP,
                 _ => throw new ArgumentOutOfRangeException(nameof(register), register, null)
             };
         }
@@ -456,6 +481,9 @@ namespace MBBSEmu.CPU
                 case Register.EDI:
                     EDI = value;
                     break;
+                case Register.EIP:
+                    EIP = value;
+                    break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(register), register, null);
             }
@@ -490,11 +518,14 @@ namespace MBBSEmu.CPU
             EDI = 0;
             ESP = 0;
             EBP = 0;
-            IP = 0;
+            EIP = 0;
             CS = 0;
             DS = 0;
             ES = 0;
             SS = 0;
+            FS = 0;
+            GS = 0;
+            EFlagsHigh = 0;
             Fpu.ControlWord = 0x37F;
             Fpu.StatusWord = 0;
             Fpu.SetStackTop(7);

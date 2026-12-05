@@ -6,310 +6,248 @@ namespace MBBSEmu.HostProcess.Structs
     /// <summary>
     ///     Full-Screen Display Session Control Block
     ///
-    ///     FSD.H
+    ///     FSD.H — supports both 16-bit packed (166 bytes) and 32-bit aligned (192 bytes) layouts.
     /// </summary>
     public class FsdscbStruct
     {
+        public bool Is32Bit { get; }
+
         /// <summary>
-        ///     Field Specifications String
+        ///     32-bit layouts hold flat addresses, so their pointers are flat (arithmetic carries past 64KB)
         /// </summary>
+        private FarPtr ReadPointer(int offset) => Is32Bit
+            ? FarPtr.FromUInt32(BitConverter.ToUInt32(Data, offset))
+            : new FarPtr(Data, offset);
+
         public FarPtr fldspc
         {
-            get => new FarPtr(Data);
+            get => ReadPointer(0);
             set => Array.Copy(value.Data, 0, Data, 0, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Room for fsdppc() to put array of field info
-        /// </summary>
         public FarPtr flddat
         {
-            get => new FarPtr(Data, 4);
+            get => ReadPointer(4);
             set => Array.Copy(value.Data, 0, Data, 4, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     room for fsdppc() to put embedded punctuation templts
-        /// </summary>
         public FarPtr mbpunc
         {
-            get => new FarPtr(Data, 8);
+            get => ReadPointer(8);
             set => Array.Copy(value.Data, 0, Data, 8, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Room for fsdans(), etc. to put answer output
-        /// </summary>
         public FarPtr newans
         {
-            get => new FarPtr(Data, 12);
+            get => ReadPointer(12);
             set => Array.Copy(value.Data, 0, Data, 12, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Field verify routine, or NULL
-        /// </summary>
         public FarPtr fldvfy
         {
-            get => new FarPtr(Data, 16);
+            get => ReadPointer(16);
             set => Array.Copy(value.Data, 0, Data, 16, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Attribute for field cursor is on
-        /// </summary>
         public byte crsatr
         {
             get => Data[20];
             set => Data[20] = value;
         }
 
-        /// <summary>
-        ///     Number of fields in field spec
-        /// </summary>
         public ushort numfld
         {
-            get => BitConverter.ToUInt16(Data, 21);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 21, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 24) : BitConverter.ToUInt16(Data, 21);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 24, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 21, 2);
+            }
         }
 
-        /// <summary>
-        ///     Number of fields in template (numtpl &lt;= numfld)
-        /// </summary>
         public ushort numtpl
         {
-            get => BitConverter.ToUInt16(Data, 23);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 23, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 28) : BitConverter.ToUInt16(Data, 23);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 28, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 23, 2);
+            }
         }
 
-        /// <summary>
-        ///     Actual length of mbpunc array, in bytes, incl NULs
-        /// </summary>
         public ushort mbleng
         {
-            get => BitConverter.ToUInt16(Data, 25);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 25, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 32) : BitConverter.ToUInt16(Data, 25);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 32, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 25, 2);
+            }
         }
 
-        /// <summary>
-        ///     Max possible length of answer string (not incl NUL)
-        /// </summary>
         public ushort maxans
         {
-            get => BitConverter.ToUInt16(Data, 27);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 27, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 36) : BitConverter.ToUInt16(Data, 27);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 36, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 27, 2);
+            }
         }
 
-        /// <summary>
-        ///     Help field length, or 0 if no help field
-        /// </summary>
         public byte hlplen
         {
-            get => Data[29];
-            set => Data[29] = value;
+            get => Data[Is32Bit ? 40 : 29];
+            set => Data[Is32Bit ? 40 : 29] = value;
         }
 
-        /// <summary>
-        ///     Help field position command
-        /// </summary>
         public byte[] hlpgto
         {
-            get => new ReadOnlySpan<byte>(Data).Slice(30, 9).ToArray();
-            set => Array.Copy(value, 0, Data, 27, hlpgto.Length);
+            get => new ReadOnlySpan<byte>(Data).Slice(Is32Bit ? 41 : 30, 9).ToArray();
+            set => Array.Copy(value, 0, Data, Is32Bit ? 41 : 30, Math.Min(value.Length, 9));
         }
 
-        /// <summary>
-        ///     Help field attribute
-        /// </summary>
         public byte hlpatr
         {
-            get => Data[39];
-            set => Data[39] = value;
+            get => Data[Is32Bit ? 50 : 39];
+            set => Data[Is32Bit ? 50 : 39] = value;
         }
 
-        /// <summary>
-        ///     Help field offset in template
-        /// </summary>
         public ushort hlpoff
         {
-            get => BitConverter.ToUInt16(Data, 40);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 40, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 52) : BitConverter.ToUInt16(Data, 40);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 52, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 40, 2);
+            }
         }
 
-        /// <summary>
-        ///     Actual length of entire current answer string
-        /// </summary>
         public ushort allans
         {
-            get => BitConverter.ToUInt16(Data, 42);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 42, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 56) : BitConverter.ToUInt16(Data, 42);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 56, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 42, 2);
+            }
         }
 
-        /// <summary>
-        ///     FSD State Code
-        /// </summary>
         public byte state
         {
-            get => Data[44];
-            set => Data[44] = value;
+            get => Data[Is32Bit ? 60 : 44];
+            set => Data[Is32Bit ? 60 : 44] = value;
         }
 
-        /// <summary>
-        ///     Current Answer
-        /// </summary>
         public byte[] ansbuf
         {
-            get => new ReadOnlySpan<byte>(Data).Slice(45, 81).ToArray();
-            set => Array.Copy(value, 0, Data, 45, value.Length);
+            get => new ReadOnlySpan<byte>(Data).Slice(Is32Bit ? 61 : 45, 81).ToArray();
+            set => Array.Copy(value, 0, Data, Is32Bit ? 61 : 45, Math.Min(value.Length, 81));
         }
 
-        /// <summary>
-        ///     Length of Current Answer + Buffered Chars
-        /// </summary>
         public byte anslen
         {
-            get => Data[126];
-            set => Data[126] = value;
+            get => Data[Is32Bit ? 142 : 126];
+            set => Data[Is32Bit ? 142 : 126] = value;
         }
 
-        /// <summary>
-        ///     Cursor position in current answer field
-        /// </summary>
         public byte ansptr
         {
-            get => Data[127];
-            set => Data[127] = value;
+            get => Data[Is32Bit ? 143 : 127];
+            set => Data[Is32Bit ? 143 : 127] = value;
         }
 
-        /// <summary>
-        ///     Type-ahead buffer
-        /// </summary>
         public byte[] typahd
         {
-            get => new ReadOnlySpan<byte>(Data).Slice(128, 20).ToArray();
-            set => Array.Copy(value, 0, Data, 128, typahd.Length);
+            get => new ReadOnlySpan<byte>(Data).Slice(Is32Bit ? 144 : 128, 20).ToArray();
+            set => Array.Copy(value, 0, Data, Is32Bit ? 144 : 128, Math.Min(value.Length, 20));
         }
 
-        /// <summary>
-        ///     # bytes stuffed into typahd[] by fsdinc()
-        /// </summary>
         public byte ahdptr
         {
-            get => Data[148];
-            set => Data[148] = value;
+            get => Data[Is32Bit ? 164 : 148];
+            set => Data[Is32Bit ? 164 : 148] = value;
         }
 
-        /// <summary>
-        ///     # bytes in typahd[] processed by fsdprc()
-        /// </summary>
         public byte hdladh
         {
-            get => Data[149];
-            set => Data[149] = value;
+            get => Data[Is32Bit ? 165 : 149];
+            set => Data[Is32Bit ? 165 : 149] = value;
         }
 
-        /// <summary>
-        ///     Index of field just entered (when state --> FSDBUF)
-        /// </summary>
         public byte entfld
         {
-            get => Data[150];
-            set => Data[150] = value;
+            get => Data[Is32Bit ? 166 : 150];
+            set => Data[Is32Bit ? 166 : 150] = value;
         }
 
-        /// <summary>
-        ///     fsdinc()'s idea of the current cursor field
-        /// </summary>
         public byte crsfld
         {
-            get => Data[151];
-            set => Data[151] = value;
+            get => Data[Is32Bit ? 167 : 151];
+            set => Data[Is32Bit ? 167 : 151] = value;
         }
 
-        /// <summary>
-        ///     shuffled field, see cursor shuffling, below
-        /// </summary>
         public byte shffld
         {
-            get => Data[152];
-            set => Data[152] = value;
+            get => Data[Is32Bit ? 168 : 152];
+            set => Data[Is32Bit ? 168 : 152] = value;
         }
 
-        /// <summary>
-        ///     Pointer into field template of current (entfld) field
-        /// </summary>
         public FarPtr ftmptr
         {
-            get => new FarPtr(Data, 153);
-            set => Array.Copy(value.Data, 0, Data, 153, FarPtr.Size);
+            get => ReadPointer(Is32Bit ? 172 : 153);
+            set => Array.Copy(value.Data, 0, Data, Is32Bit ? 172 : 153, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Flags for the FSD
-        /// </summary>
         public byte flags
         {
-            get => Data[157];
-            set => Data[157] = value;
+            get => Data[Is32Bit ? 176 : 157];
+            set => Data[Is32Bit ? 176 : 157] = value;
         }
 
-        /// <summary>
-        ///     Keeps track of multiple choice options
-        /// </summary>
         public FarPtr altptr
         {
-            get => new FarPtr(Data, 158);
-            set => Array.Copy(value.Data, 0, Data, 158, FarPtr.Size);
+            get => ReadPointer(Is32Bit ? 180 : 158);
+            set => Array.Copy(value.Data, 0, Data, Is32Bit ? 180 : 158, FarPtr.Size);
         }
 
-        /// <summary>
-        ///     Keystroke that initiated exit of field
-        /// </summary>
         public ushort xitkey
         {
-            get => BitConverter.ToUInt16(Data, 162);
-            set => Array.Copy(BitConverter.GetBytes(value), 0, Data, 162, sizeof(ushort));
+            get => Is32Bit ? (ushort)BitConverter.ToInt32(Data, 184) : BitConverter.ToUInt16(Data, 162);
+            set
+            {
+                if (Is32Bit) Array.Copy(BitConverter.GetBytes((int)value), 0, Data, 184, 4);
+                else Array.Copy(BitConverter.GetBytes(value), 0, Data, 162, 2);
+            }
         }
 
-        /// <summary>
-        ///     Count of changes during session
-        /// </summary>
         public byte chgcnt
         {
-            get => Data[164];
-            set => Data[164] = value;
+            get => Data[Is32Bit ? 188 : 164];
+            set => Data[Is32Bit ? 188 : 164] = value;
         }
 
-        /// <summary>
-        ///     Maximum "Y" coordinate of session/display
-        /// </summary>
         public byte maxy
         {
-            get => Data[165];
-            set => Data[165] = value;
+            get => Data[Is32Bit ? 189 : 165];
+            set => Data[Is32Bit ? 189 : 165] = value;
         }
 
-        /// <summary>
-        ///     Size of the Struct
-        /// </summary>
         public const ushort Size = 166;
+        public const ushort Size32 = 192;
 
-        /// <summary>
-        ///     Raw Struct Data
-        /// </summary>
+        public static ushort GetSize(bool is32Bit) => is32Bit ? Size32 : Size;
+
         public readonly byte[] Data;
 
-        /// <summary>
-        ///     Constructor with initial value parameter
-        /// </summary>
-        /// <param name="structData"></param>
-        public FsdscbStruct(ReadOnlySpan<byte> structData)
+        public FsdscbStruct(ReadOnlySpan<byte> structData, bool is32Bit = false)
         {
-            if (structData.Length != Size)
-                throw new Exception($"Invalid size for Fsdscb ({Data.Length} bytes, expected {Size} length)");
+            Is32Bit = is32Bit;
+            var expectedSize = GetSize(is32Bit);
+            if (structData.Length != expectedSize)
+                throw new Exception($"Invalid size for Fsdscb ({structData.Length} bytes, expected {expectedSize} length)");
 
             Data = structData.ToArray();
         }
-
     }
 }

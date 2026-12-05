@@ -20,6 +20,12 @@ namespace MBBSEmu.Tests.Integration
     {
         private readonly string[] _moduleFiles = { "MBBSEMU.DAT", "MBBSEMU.DLL", "MBBSEMU.MCV", "MBBSEMU.MDF", "MBBSEMU.MSG" };
 
+        /// <summary>
+        ///     When true, deploys the 32-bit PE32 build (MBBSEMU32.DLL) as MBBSEMU.DLL
+        ///     instead of the 16-bit NE build so the exact same integration tests run against both.
+        /// </summary>
+        protected virtual bool Use32BitModule => false;
+
         protected readonly string _modulePath;
         protected TestSession _session;
 
@@ -65,7 +71,8 @@ namespace MBBSEmu.Tests.Integration
         {
             foreach (var file in _moduleFiles)
             {
-                File.WriteAllBytes(Path.Combine(_modulePath, file), resourceManager.GetResource($"MBBSEmu.Tests.Assets.{file}").ToArray());
+                var resourceFile = (Use32BitModule && file == "MBBSEMU.DLL") ? "MBBSEMU32.DLL" : file;
+                File.WriteAllBytes(Path.Combine(_modulePath, file), resourceManager.GetResource($"MBBSEmu.Tests.Assets.{resourceFile}").ToArray());
             }
         }
 

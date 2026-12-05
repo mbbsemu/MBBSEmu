@@ -17,9 +17,23 @@ namespace MBBSEmu.Module
         private readonly IFileUtility _fileUtility;
 
         /// <summary>
-        ///     Module DLL
+        ///     16-bit NE Module DLL
         /// </summary>
         public NEFile File;
+
+        /// <summary>
+        ///     32-bit PE32 Module DLL (non-null when the loaded DLL is a Win32 PE32 binary)
+        /// </summary>
+        public PEFile PeFile;
+
+        /// <summary>
+        ///     True when this DLL is a 32-bit Windows PE32 binary
+        /// </summary>
+        public bool Is32Bit => PeFile != null;
+
+        public string FileName => PeFile?.FileName ?? File?.FileName;
+        public string CRC32 => PeFile?.CRC32 ?? File?.CRC32;
+        public int FileLength => PeFile?.FileContent?.Length ?? File?.FileContent?.Length ?? 0;
 
         /// <summary>
         ///     Entry Points for the Module, as defined by register_module()
@@ -82,6 +96,21 @@ namespace MBBSEmu.Module
                     Array.Copy(bytesToPatch.ToArray(), 0, fileData, p.AbsoluteOffset,
                         bytesToPatch.Length);
                 }
+            }
+
+            if (PEFile.IsPE32(fileData))
+            {
+                PeFile = new PEFile(_logger, fullNeFilePath, fileData);
+
+                //Segment:offset patches have no meaning for a flat PE32 image; absolute file-offset patches (above) still apply
+                if (modulePatches != null)
+                {
+                    foreach (var p in modulePatches.Where(x => (bool)x?.Enabled && x.Addresses?.Count > 0 &&
+                                 string.Compare(x.CRC32, fileCRC32, StringComparison.InvariantCultureIgnoreCase) == 0))
+                        _logger.Warn($"Patch {p.Name} not applied: segment:offset address patches aren't supported for 32-bit PE32 module {file}; use an absolute offset patch");
+                }
+
+                return true;
             }
 
             File = new NEFile(_logger, fullNeFilePath, fileData);

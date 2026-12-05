@@ -4,6 +4,7 @@ using MBBSEmu.Disassembler;
 using MBBSEmu.DOS.Structs;
 using MBBSEmu.HostProcess.ExecutionUnits;
 using MBBSEmu.HostProcess.ExportedModules;
+using MBBSEmu.HostProcess.ExportedModules.Win32;
 using MBBSEmu.IO;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
@@ -39,6 +40,75 @@ namespace MBBSEmu.Module
         public IMemoryCore Memory;
 
         public ProtectedModeMemoryCore ProtectedMemory;
+
+        /// <summary>
+        ///     32-bit flat memory core (non-null when Is32Bit is true)
+        /// </summary>
+        public Flat32MemoryCore FlatMemory;
+
+        /// <summary>
+        ///     Win32 / Worldgroup 32-bit import bridge (non-null when Is32Bit is true)
+        /// </summary>
+        public Win32ExportBridge Win32Bridge;
+
+        /// <summary>
+        ///     True when this module's main DLL is a 32-bit Windows PE32 binary
+        /// </summary>
+        public bool Is32Bit => MainModuleDll?.Is32Bit == true;
+
+        /// <summary>
+        ///     Set when an execution of this module crashed (crash report saved). Distinguishes a crashed module from one a
+        ///     sysop disabled, which still needs its 32-bit DLLs detached at shutdown.
+        /// </summary>
+        public bool Crashed { get; private set; }
+
+        /// <summary>
+        ///     32-bit DLLs whose DllMain(DLL_PROCESS_ATTACH) succeeded, in attach order: each is owed a
+        ///     DLL_PROCESS_DETACH (in reverse order), even if a later DLL's attach fails
+        /// </summary>
+        public List<MbbsDll> AttachedPe32Dlls { get; } = new();
+
+        private int _executionDepth;
+
+        /// <summary>
+        ///     True when the most recent outermost Execute32 call terminated with an unhandled exception.
+        ///     Allows callers (e.g. MbbsHost.AddModule) to distinguish a DllMain crash from a pre-disabled module.
+        /// </summary>
+        internal bool LastExecutionCrashed { get; private set; }
+
+        /// <summary>
+        ///     32-bit execution units currently running, innermost last. A nested Execute32 (a callback made while an
+        ///     import is being serviced) starts its stack below the innermost unit's live ESP so it can't overlap the
+        ///     caller's frames, however deep they are.
+        /// </summary>
+        private readonly List<ExecutionUnit> _activeExecutionUnits32 = new();
+
+        /// <summary>
+        ///     Gap left below the caller's ESP before a nested 32-bit call's stack starts
+        /// </summary>
+        private const uint NestedStackGap = 0x100;
+
+        /// <summary>
+        ///     Minimum stack a nested 32-bit call is given before it's refused as stack exhaustion
+        /// </summary>
+        private const uint MinimumNestedStack = 0x10000;
+
+        /// <summary>
+        ///     Initial stack top for a 32-bit execution: STACK_TOP for an outermost call, otherwise just below the
+        ///     calling execution unit's live ESP (16-byte aligned). Throws when that leaves less than MinimumNestedStack.
+        /// </summary>
+        internal static uint GetExecute32StackTop(uint? callerEsp, int depth)
+        {
+            if (callerEsp == null)
+                return Flat32MemoryCore.STACK_TOP;
+
+            var esp = callerEsp.Value;
+            if (esp < Flat32MemoryCore.STACK_LIMIT + NestedStackGap + MinimumNestedStack || esp > Flat32MemoryCore.STACK_END)
+                throw new InsufficientExecutionStackException(
+                    $"32-bit stack exhausted by nested calls (depth {depth}, caller ESP 0x{esp:X8})");
+
+            return (esp - NestedStackGap) & ~0xFu;
+        }
 
         /// <summary>
         ///     The unique name of the module (same as the DLL name)
@@ -211,16 +281,25 @@ namespace MBBSEmu.Module
             ExportedModuleDictionary = new Dictionary<ushort, IExportedModule>(6);
             ExecutionUnits = new Queue<ExecutionUnit>(2);
 
-            Memory = memoryCore ?? new ProtectedModeMemoryCore(logger);
-            ProtectedMemory = (ProtectedModeMemoryCore)Memory;
+            if (Is32Bit)
+            {
+                FlatMemory = new Flat32MemoryCore(logger);
+                Memory = FlatMemory;
+                ProtectedMemory = null;
+            }
+            else
+            {
+                Memory = memoryCore ?? new ProtectedModeMemoryCore(logger);
+                ProtectedMemory = (ProtectedModeMemoryCore)Memory;
 
-            //Declare PSP Segment
-            var psp = new PSPStruct { NextSegOffset = 0x9FFF, EnvSeg = 0xFFFF };
-            ProtectedMemory.AddSegment(0x4000);
-            Memory.SetArray(0x4000, 0, psp.Data);
+                //Declare PSP Segment
+                var psp = new PSPStruct { NextSegOffset = 0x9FFF, EnvSeg = 0xFFFF };
+                ProtectedMemory.AddSegment(0x4000);
+                Memory.SetArray(0x4000, 0, psp.Data);
 
-            Memory.AllocateVariable("Int21h-PSP", sizeof(ushort));
-            Memory.SetWord("Int21h-PSP", 0x4000);
+                Memory.AllocateVariable("Int21h-PSP", sizeof(ushort));
+                Memory.SetWord("Int21h-PSP", 0x4000);
+            }
 
             //Find _INIT_ values if any
             foreach (var dll in ModuleDlls)
@@ -231,6 +310,10 @@ namespace MBBSEmu.Module
                     dll.EntryPoints["_INIT_"] = null;
                     return;
                 }
+
+                // 32-bit PE32 _INIT_ entry point is resolved after MapPEImage() sets LoadedImageBase
+                if (dll.Is32Bit)
+                    continue;
 
                 //Setup _INIT_ Entrypoint
                 FarPtr initEntryPointPointer;
@@ -289,6 +372,20 @@ namespace MBBSEmu.Module
         public ICpuRegisters Execute(FarPtr entryPoint, ushort channelNumber, bool simulateCallFar = false, bool bypassSetState = false,
             Queue<ushort> initialStackValues = null, ushort initialStackPointer = CpuCore.STACK_BASE)
         {
+            if (Is32Bit)
+            {
+                //16-bit callers only pass C `int` arguments here (callers passing pointers use Execute32 with a
+                //Queue<uint>), so each word is sign-extended to a 32-bit int: -1 (0xFFFF) becomes 0xFFFFFFFF
+                Queue<uint> args32 = null;
+                if (initialStackValues != null && initialStackValues.Count > 0)
+                {
+                    args32 = new Queue<uint>(initialStackValues.Count);
+                    while (initialStackValues.TryDequeue(out var v))
+                        args32.Enqueue((uint)(int)(short)v);
+                }
+                return Execute32(entryPoint, channelNumber, bypassSetState, args32);
+            }
+
             ICpuRegisters resultRegisters = null;
             ExecutionUnit executionUnit = null;
             try
@@ -319,6 +416,7 @@ namespace MBBSEmu.Module
             {
                 //Set Module Status to Disabled
                 ModuleConfig.ModuleEnabled = false;
+                Crashed = true;
 
                 //Grab the Registers from the Execution Unit
                 var registers = executionUnit?.ModuleCpuRegisters;
@@ -341,6 +439,113 @@ namespace MBBSEmu.Module
         }
 
         /// <summary>
+        ///     Executes a 32-bit PE32 routine at the given flat address (encoded in FarPtr)
+        ///     with optional 32-bit stack arguments (pushed in queue order: rightmost arg first for cdecl/stdcall).
+        /// </summary>
+        public ICpuRegisters Execute32(FarPtr entryPoint, ushort channelNumber, bool bypassSetState = false,
+            Queue<uint> initialStackValues32 = null)
+        {
+            ExecutionUnit executionUnit = null;
+            var started = false;
+            // Captured before anything changes them, and restored in the outer finally however this execution ends
+            var savedExportedState = ExportedModuleDictionary.Values.OfType<ExportedModuleBase>()
+                .Select(m => (m, m.Registers, m.ActiveArgMap32, m.ModuleDll)).ToList();
+            var depth = _executionDepth++;
+            if (depth == 0)
+                LastExecutionCrashed = false;
+            try
+            {
+                var entryVa = entryPoint.ToUInt32();
+                for (ushort i = 0; i < ModuleDlls.Count; i++)
+                {
+                    var dll = ModuleDlls[i];
+                    if (dll.PeFile != null &&
+                        entryVa >= dll.PeFile.LoadedImageBase &&
+                        entryVa < dll.PeFile.LoadedImageBase + dll.PeFile.SizeOfImage)
+                    {
+                        foreach (var (_, value) in ExportedModuleDictionary)
+                            ((ExportedModuleBase)value).ModuleDll = i;
+                        break;
+                    }
+                }
+
+                if (!ExecutionUnits.TryDequeue(out executionUnit))
+                {
+                    _logger.Debug($"({ModuleIdentifier}) Exhausted execution Units, creating additional");
+                    executionUnit = new ExecutionUnit(Memory, _clock, _fileUtility, ExportedModuleDictionary, _logger, ModulePath, Win32Bridge);
+                }
+
+                var stackTop = GetExecute32StackTop(
+                    _activeExecutionUnits32.Count > 0 ? _activeExecutionUnits32[^1].ModuleCpuRegisters.ESP : null, depth);
+
+                _activeExecutionUnits32.Add(executionUnit);
+                ICpuRegisters resultRegisters;
+                try
+                {
+                    started = true;
+                    resultRegisters = executionUnit.Execute32(entryVa, channelNumber, bypassSetState, initialStackValues32, stackTop);
+                }
+                finally
+                {
+                    _activeExecutionUnits32.RemoveAt(_activeExecutionUnits32.Count - 1);
+                }
+
+                return resultRegisters;
+            }
+            catch (NestedExecutionCrashedException) when (depth > 0)
+            {
+                // Already reported by the innermost execution: keep unwinding to the outermost one
+                throw;
+            }
+            catch (NestedExecutionCrashedException)
+            {
+                // The crash in a nested execution was reported and the module disabled there; the outermost execution
+                // just stops, rather than its CPU running on with a bogus return value from the nested call
+                LastExecutionCrashed = true;
+                return new CpuRegisters { EAX = 1, Halt = true };
+            }
+            catch (Exception e)
+            {
+                LastExecutionCrashed = true;
+                ModuleConfig.ModuleEnabled = false;
+                Crashed = true;
+                // A unit taken from the pool still holds its previous run's registers until this run starts
+                var registers = started ? executionUnit?.ModuleCpuRegisters : null;
+                var crashReport = new CrashReport(this, registers, e);
+                var fileName = crashReport.Save();
+
+                _messagingCenter?.Send(this, EnumMessageEvent.DisableModule, ModuleIdentifier);
+
+                _logger.Error($"({ModuleIdentifier}) CRASH: {e.Message}");
+                _logger.Error($"Crash log saved to: {fileName}");
+
+                // A nested execution (a callback made while servicing an import) can't just return: the outer CPU would
+                // carry on with EAX=1 as the callback's result. Unwind to the outermost execution, which stops.
+                if (depth > 0)
+                    throw new NestedExecutionCrashedException(e);
+
+                return new CpuRegisters { EAX = 1, Halt = true };
+            }
+            finally
+            {
+                _executionDepth--;
+
+                // This execution re-pointed every exported module at its own CPU registers, argument map and DLL; the
+                // caller (e.g. an import that made a nested call) carries on with its own, even if setup threw
+                foreach (var (exported, registers, argMap, moduleDll) in savedExportedState)
+                {
+                    exported.Registers = registers;
+                    exported.ActiveArgMap32 = argMap;
+                    exported.ModuleDll = moduleDll;
+                }
+
+                // Back to the pool whether the run finished or crashed (Execute32 resets the CPU before each run)
+                if (executionUnit != null)
+                    ExecutionUnits.Enqueue(executionUnit);
+            }
+        }
+
+        /// <summary>
         ///     Loads the specified DLL, and then inspects that DLLs Module Reference Table to import any additional
         ///     references it might require recursively.
         /// </summary>
@@ -351,6 +556,35 @@ namespace MBBSEmu.Module
             if (!requiredDll.Load(dllToLoad, ModulePath, ModuleConfig.Patches))
             {
                 _logger.Error($"Unable to load {dllToLoad}");
+                return;
+            }
+
+            // A module is either all 16-bit NE or all 32-bit PE32: the two run on different CPU and memory cores
+            if (ModuleDlls.Count > 0 && requiredDll.Is32Bit != ModuleDlls[0].Is32Bit)
+                throw new InvalidOperationException(
+                    $"({ModuleConfig.ModuleIdentifier}) {dllToLoad} is a {(requiredDll.Is32Bit ? "32-bit PE32" : "16-bit NE")} DLL, " +
+                    $"but {ModuleDlls[0].FileName} is {(ModuleDlls[0].Is32Bit ? "32-bit PE32" : "16-bit NE")}; mixing them in one module isn't supported");
+
+            if (requiredDll.Is32Bit)
+            {
+                ModuleDlls.Add(requiredDll);
+                _logger.Info($"Loaded 32-bit PE32 DLL {dllToLoad}");
+
+                // Imports and export-forwarder targets: a DLL reached only through a forwarder must be loaded too
+                foreach (var importDllName in requiredDll.PeFile.DependencyDllNames)
+                {
+                    var upper = importDllName.ToUpperInvariant();
+                    if (IsSystemOrHostPe32Dll(upper))
+                        continue;
+
+                    var baseName = Path.GetFileNameWithoutExtension(importDllName);
+                    if (ModuleDlls.All(x => !string.Equals(Path.GetFileNameWithoutExtension(x.FileName), baseName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var found = _fileUtility.FindFile(ModulePath, $"{baseName}.DLL");
+                        if (File.Exists(Path.Combine(ModulePath, found)))
+                            LoadModuleDll(baseName);
+                    }
+                }
                 return;
             }
 
@@ -368,6 +602,20 @@ namespace MBBSEmu.Module
                     LoadModuleDll(import);
             }
         }
+
+        private static bool IsSystemOrHostPe32Dll(string upperDllName) =>
+            upperDllName == "WGSERVER.EXE" ||
+            upperDllName == "GALGSBL.DLL" ||
+            upperDllName == "KERNEL32.DLL" ||
+            upperDllName == "USER32.DLL" ||
+            upperDllName == "ADVAPI32.DLL" ||
+            upperDllName == "NTDLL.DLL" ||
+            upperDllName == "WS2_32.DLL" ||
+            upperDllName == "WSOCK32.DLL" ||
+            upperDllName.StartsWith("VCRUNTIME", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("API-MS-WIN-", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("UCRTBASE", StringComparison.Ordinal) ||
+            upperDllName.StartsWith("MSVC", StringComparison.Ordinal);
 
         /// <summary>
         ///     Returns a list of each Class which Implements IExportedModule

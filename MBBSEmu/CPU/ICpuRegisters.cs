@@ -60,7 +60,10 @@ namespace MBBSEmu.CPU
         ushort ES { get; set; }
         ushort SS { get; set; }
         ushort CS { get; set; }
+        uint EIP { get; set; }
         ushort IP { get; set; }
+        ushort FS { get; set; }
+        ushort GS { get; set; }
         ushort F { get; set; }
         bool CarryFlag { get; set; }
         bool SignFlag { get; set; }

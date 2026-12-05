@@ -3,6 +3,7 @@ using MBBSEmu.CPU;
 using MBBSEmu.Date;
 using MBBSEmu.DOS.Interrupts;
 using MBBSEmu.HostProcess.ExportedModules;
+using MBBSEmu.HostProcess.ExportedModules.Win32;
 using MBBSEmu.IO;
 using MBBSEmu.Logging;
 using MBBSEmu.Memory;
@@ -39,9 +40,19 @@ namespace MBBSEmu.HostProcess.ExecutionUnits
 
         public string Path { get; init; }
 
-        public ExecutionUnit(IMemoryCore moduleMemory, IClock clock, IFileUtility fileUtility, Dictionary<ushort, IExportedModule> exportedModuleDictionary, IMessageLogger logger, string path)
+        public ExecutionUnit(IMemoryCore moduleMemory, IClock clock, IFileUtility fileUtility, Dictionary<ushort, IExportedModule> exportedModuleDictionary, IMessageLogger logger, string path, Win32ExportBridge win32Bridge = null)
         {
-            ModuleCpu = new CpuCore(logger);
+            if (moduleMemory is Flat32MemoryCore)
+            {
+                var cpu32 = new CpuCore32(logger);
+                if (win32Bridge != null)
+                    cpu32.SetExternal32Delegate(thunk => win32Bridge.InvokeThunk(thunk, cpu32));
+                ModuleCpu = cpu32;
+            }
+            else
+            {
+                ModuleCpu = new CpuCore(logger);
+            }
             ModuleCpuRegisters = ModuleCpu;
             ModuleMemory = moduleMemory;
             ExportedModuleDictionary = exportedModuleDictionary;
@@ -134,6 +145,42 @@ namespace MBBSEmu.HostProcess.ExecutionUnits
                 return ModuleCpuRegisters;
 
             //Update Our State
+            ExportedModuleDictionary[Majorbbs.Segment].UpdateSession(channelNumber);
+            return ModuleCpuRegisters;
+        }
+
+        /// <summary>
+        ///     Begins emulated 32-bit x86 execution at the given flat virtual address.
+        /// </summary>
+        public ICpuRegisters Execute32(uint entryAddress, ushort channelNumber, bool bypassState = false,
+            Queue<uint> initialStackValues32 = null, uint initialStackTop = Flat32MemoryCore.STACK_TOP)
+        {
+            var cpu32 = (CpuCore32)ModuleCpu;
+            cpu32.Reset32(initialStackTop);
+
+            if (initialStackValues32 != null)
+            {
+                while (initialStackValues32.TryDequeue(out var valueToPush))
+                    cpu32.PushDWord(valueToPush);
+            }
+
+            // Return address sentinel so RET cleanly halts execution
+            cpu32.PushDWord(Flat32MemoryCore.HALT_SENTINEL);
+            ModuleCpuRegisters.EIP = entryAddress;
+
+            foreach (var em in ExportedModuleDictionary.Values)
+            {
+                if (!bypassState)
+                    em.SetState(channelNumber);
+
+                em.SetRegisters(ModuleCpuRegisters);
+            }
+
+            ModuleCpu.Run();
+
+            if (bypassState)
+                return ModuleCpuRegisters;
+
             ExportedModuleDictionary[Majorbbs.Segment].UpdateSession(channelNumber);
             return ModuleCpuRegisters;
         }

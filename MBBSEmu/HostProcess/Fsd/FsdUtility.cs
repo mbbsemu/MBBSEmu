@@ -419,12 +419,13 @@ namespace MBBSEmu.HostProcess.Fsd
         /// </summary>
         /// <param name="fsdfldSpan"></param>
         /// <param name="fields"></param>
-        public void SetFieldAttributes(ReadOnlySpan<byte> fsdfldSpan, List<FsdFieldSpec> fields)
+        public void SetFieldAttributes(ReadOnlySpan<byte> fsdfldSpan, List<FsdFieldSpec> fields, bool is32Bit = false)
         {
+            var entrySize = FsdfldStruct.GetSize(is32Bit);
             for (var i = 0; i < fields.Count; i++)
             {
-                var offset = i * FsdfldStruct.Size;
-                var currentFieldStruct = new FsdfldStruct(fsdfldSpan.Slice(offset, FsdfldStruct.Size));
+                var offset = i * entrySize;
+                var currentFieldStruct = new FsdfldStruct(fsdfldSpan.Slice(offset, entrySize), is32Bit);
 
                 //Field Evaluations
                 fields[i].IsReadOnly = currentFieldStruct.flags.IsFlagSet((byte)EnumFsdfldFlags.FFFAVD);
